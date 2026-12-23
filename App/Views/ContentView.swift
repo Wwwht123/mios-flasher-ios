@@ -181,7 +181,7 @@ struct ContentView: View {
     @EnvironmentObject private var model: AppModel
     @State private var showFirmwarePicker = false
     @State private var showThemePicker = false
-    @State private var confirmFlash = false
+    @State private var activeModal: ConfirmModalData?
 
     var body: some View {
         ZStack {
@@ -189,10 +189,10 @@ struct ContentView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     HeaderCard()
-                    ConnectionCard()
+                    ConnectionCard(activeModal: $activeModal)
                     WifiCard()
-                    OtaCard(showFirmwarePicker: $showFirmwarePicker, confirmFlash: $confirmFlash)
-                    ThemeCard(showThemePicker: $showThemePicker)
+                    OtaCard(showFirmwarePicker: $showFirmwarePicker, activeModal: $activeModal)
+                    ThemeCard(showThemePicker: $showThemePicker, activeModal: $activeModal)
                     LogCard()
                     Text("协议移植自 miosflasher_v1.6.5.apk (com.mios.flasher) · 仅用于自车仪表固件/主题维护")
                         .font(.system(size: 10))
@@ -203,6 +203,9 @@ struct ContentView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 16)
             }
+
+            ConfirmModalHost(modal: $activeModal)
+                .zIndex(100)
         }
         .preferredColorScheme(.dark)
         .onAppear { model.refreshLocalFiles() }
@@ -219,10 +222,6 @@ struct ContentView: View {
             case "bin": model.pickFirmwareFile(url: url)
             default: model.log("[ERR] 不支持的文件类型: \(url.lastPathComponent)")
             }
-        }
-        .confirmationDialog("确认开始刷机？刷写过程中请勿断开仪表电源。", isPresented: $confirmFlash, titleVisibility: .visible) {
-            Button("开始刷机", role: .destructive) { model.startFlash() }
-            Button("取消", role: .cancel) {}
         }
     }
 }
@@ -274,7 +273,7 @@ struct HeaderCard: View {
 
 struct ConnectionCard: View {
     @EnvironmentObject private var model: AppModel
-    @State private var confirmClearKeys = false
+    @Binding var activeModal: ConfirmModalData?
 
     private var filtered: [DiscoveredDevice] {
         model.showAllDevices ? model.devices : model.devices.filter { $0.looksLikeNinebot }
@@ -363,7 +362,23 @@ struct ConnectionCard: View {
             }
 
             ActionButton(title: "清除本机配对密钥", icon: "trash", color: Palette.red,
-                         disabled: model.savedKeyCount == 0) { confirmClearKeys = true }
+                         disabled: model.savedKeyCount == 0) {
+                let count = model.savedKeyCount
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                    activeModal = ConfirmModalData(
+                        icon: "lock.slash.fill",
+                        accentColor: Palette.red,
+                        title: "清除本机配对密钥？",
+                        message: "清除后本机将无法自动登录车辆，下次连接需重新「临时配对」并按车把键确认。",
+                        details: [
+                            ConfirmModalDetail(key: "已保存", value: "\(count) 把车辆密钥", valueColor: Palette.amber)
+                        ],
+                        confirmTitle: "清除 \(count) 把密钥"
+                    ) {
+                        model.clearSavedKeys()
+                    }
+                }
+            }
 
             Text(model.identity == nil
                  ? "「临时配对」需先扫描并连接车辆：握手读到车辆 SN 后才可用（配对要用到车辆返回的 authParameter）。"
@@ -388,11 +403,6 @@ struct ConnectionCard: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 8).fill(banner.color.opacity(0.12)))
             }
-        }
-        .confirmationDialog("清除本机保存的全部配对密钥？清除后需要重新临时配对（按车把键）。",
-                            isPresented: $confirmClearKeys, titleVisibility: .visible) {
-            Button("清除 \(model.savedKeyCount) 把密钥", role: .destructive) { model.clearSavedKeys() }
-            Button("取消", role: .cancel) {}
         }
     }
 }
@@ -495,7 +505,7 @@ struct WifiCard: View {
 struct OtaCard: View {
     @EnvironmentObject private var model: AppModel
     @Binding var showFirmwarePicker: Bool
-    @Binding var confirmFlash: Bool
+    @Binding var activeModal: ConfirmModalData?
 
     private var choiceTitle: String {
         switch model.firmwareChoice {
@@ -587,7 +597,23 @@ struct OtaCard: View {
                 ActionButton(title: model.flashing ? "刷机中..." : "开始刷机",
                              icon: "arrow.down.circle", color: Palette.green, filled: true,
                              disabled: model.flashing || model.tftIP.isEmpty) {
-                    confirmFlash = true
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        activeModal = ConfirmModalData(
+                            icon: "exclamationmark.triangle.fill",
+                            accentColor: Palette.red,
+                            title: "确认刷入 TFT 固件？",
+                            message: "即将通过 Wi-Fi OTA 写入仪表固件，完成后仪表将自动重启。",
+                            details: [
+                                ConfirmModalDetail(key: "方案", value: model.firmwareChoice.title),
+                                ConfirmModalDetail(key: "固件包", value: choiceTitle, valueColor: Palette.blue),
+                                ConfirmModalDetail(key: "目标地址", value: "\(model.tftIP):\(model.tftPort)")
+                            ],
+                            warning: "刷写期间请保持仪表持续供电，切勿断电、锁车或远离车机热点。",
+                            confirmTitle: "开始刷机"
+                        ) {
+                            model.startFlash()
+                        }
+                    }
                 }
                 ActionButton(title: "取消", icon: "stop.circle", color: Palette.red,
                              disabled: !model.flashing) { model.cancelFlash() }
@@ -640,7 +666,7 @@ struct OtaCard: View {
 struct ThemeCard: View {
     @EnvironmentObject private var model: AppModel
     @Binding var showThemePicker: Bool
-    @State private var pendingDelete: MthClient.SlotInfo?
+    @Binding var activeModal: ConfirmModalData?
 
     var body: some View {
         CardContainer(title: "④ 主题管理 (MTH1 / NTM1)",
@@ -694,7 +720,26 @@ struct ThemeCard: View {
                                 .buttonStyle(.plain)
                                 .disabled(model.themeBusy)
                                 Button {
-                                    pendingDelete = slot
+                                    let isActive = catalog.activeSlot == slot.slot
+                                    var details: [ConfirmModalDetail] = [
+                                        ConfirmModalDetail(key: "主题名称", value: slot.title),
+                                        ConfirmModalDetail(key: "标识大小", value: "\(slot.slug) · \(formatSlotSize(slot.size))", valueColor: Palette.muted)
+                                    ]
+                                    if isActive {
+                                        details.append(ConfirmModalDetail(key: "当前状态", value: "正在使用（删除后将切回内置主题）", valueColor: Palette.amber))
+                                    }
+                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                        activeModal = ConfirmModalData(
+                                            icon: "trash.fill",
+                                            accentColor: Palette.red,
+                                            title: "删除槽位 #\(slot.slot) 的主题？",
+                                            message: "删除后该主题将从仪表移除，如需使用需重新上传。",
+                                            details: details,
+                                            confirmTitle: "确认删除"
+                                        ) {
+                                            model.deleteSlot(slot.slot)
+                                        }
+                                    }
                                 } label: {
                                     Image(systemName: "trash")
                                         .font(.system(size: 11))
@@ -747,16 +792,6 @@ struct ThemeCard: View {
                     .progressViewStyle(LinearProgressViewStyle(tint: Palette.amber))
             }
         }
-        .confirmationDialog("删除槽位 #\(pendingDelete?.slot ?? 0) 的主题？",
-                            isPresented: Binding(get: { pendingDelete != nil },
-                                                 set: { if !$0 { pendingDelete = nil } }),
-                            titleVisibility: .visible) {
-            Button("删除", role: .destructive) {
-                if let slot = pendingDelete { model.deleteSlot(slot.slot) }
-                pendingDelete = nil
-            }
-            Button("取消", role: .cancel) { pendingDelete = nil }
-        }
         .sheet(isPresented: $showThemePicker) {
             DocumentPicker(
                 onPick: { url in
@@ -769,6 +804,11 @@ struct ThemeCard: View {
                 }
             )
         }
+    }
+
+    private func formatSlotSize(_ bytes: Int) -> String {
+        if bytes < 1024 { return "\(bytes) B" }
+        return String(format: "%.1f KB", Double(bytes) / 1024.0)
     }
 
     private func themeColor(_ theme: BuiltinTheme) -> Color {
