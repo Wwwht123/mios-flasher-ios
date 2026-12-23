@@ -354,12 +354,13 @@ public final class MthClient {
         }
     }
 
-    public func select(slot: Int, expectedSeq: UInt32, expectedCrc: UInt32, enforceIdentity: Bool) throws -> SelectResult {
+    public func select(slot: Int, expectedSeq: UInt32, expectedCrc: UInt32, enforceIdentity: Bool, timeout: TimeInterval? = nil) throws -> SelectResult {
         let response = try rpc(.select,
                                slot: slot,
                                offset: enforceIdentity ? Int(expectedSeq) : 0,
                                length: enforceIdentity ? 1 : 0,
-                               crc32: enforceIdentity ? expectedCrc : 0)
+                               crc32: enforceIdentity ? expectedCrc : 0,
+                               timeout: timeout)
         return SelectResult(activeSlot: Int(response[6]), seq: response.u32le(at: 20))
     }
 

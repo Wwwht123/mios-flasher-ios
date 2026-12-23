@@ -202,7 +202,7 @@ swift test
 | `ktm_track_big.ntm` | 482,000 B / `de5bf4ad…` | 未变 |
 | 原厂 2.5.15 回滚包 | 3,995,664 B / `5e1ad2ce…` | 未变 |
 | 新增协议与 UI | — | 对齐上游 APK 新增 `MTH_OP_FS_STAT (48)` / `MTH_OP_FS_LIST (49)` 与错误码 `NOSPC (8)` / `NOMEM (9)`；新增「仪表存储 · /data」面板（容量查询、只读目录浏览、带快照核对与二次确认的「清理 MiOS 残留」；刻意不接入任意文件删除 `FS_DELETE (50)` 以防误删原厂文件） |
-| 实车问题修复 | — | 1. **修复读取 Wi-Fi 参数时界面冻死**：补全 `AppModel` 中 5 处 BLE/Wi-Fi `Task` 的 `@MainActor`，移除 `@Published var tftIP` 的嵌套 `didSet` 改为 `.onChange`；<br>2. **修复大主题 UDP 频断与 COMMIT 假报错**：`openThemeChannel` 在 UDP 探测（`attempts=2`）通过后恢复为与 Android 一致的 `attempts=5`（DATA 3.75s / COMMIT 14s）；<br>3. **主题与固件校验体验优化**：上传主题进度条 60 ms 节流（保留全部关键阶段实时提示，固件刷写进度不变）；删除槽位后复用原连接并后台缓 0.35s 拉目录，避免重连撞车卡死刷新按钮；固件包校验通过新增绿色横幅与对勾反馈、失败新增红色横幅提示；<br>4. **CI 优化**：使用 `macos-15-intel`、跳过 `brew update`、增加同分支 `concurrency` 防排队超时 |
+| 实车问题修复 | — | 1. **修复读取 Wi-Fi 参数时界面冻死**：补全 `AppModel` 中 5 处 BLE/Wi-Fi `Task` 的 `@MainActor`，移除 `@Published var tftIP` 的嵌套 `didSet` 改为 `.onChange`；<br>2. **修复大主题 UDP 频断与 COMMIT 假报错**：`openThemeChannel` 在 UDP 探测（`attempts=2`）通过后恢复为与 Android 一致的 `attempts=5`（DATA 3.75s / COMMIT 14s）；<br>3. **主题与固件校验体验优化**：上传主题进度条 60 ms 节流（保留全部关键阶段实时提示，固件刷写进度不变）；删除/切换槽位后均复用原连接并后台缓 0.35s 拉目录，切换超时收紧至 4s 且回包丢失时自动核对目录确认（避免卡 14s 假报错）；固件包校验通过新增绿色横幅与对勾反馈、失败新增红色横幅提示；<br>4. **CI 优化**：使用 `macos-15-intel`、跳过 `brew update`、增加同分支 `concurrency` 防排队超时 |
 
 > v1.6.4 实车验证通过：蓝牙认证、Wi-Fi 参数读取、1.6.4 固件 OTA 刷写、`/data` 容量查询（12.98 MiB）与目录浏览、950 KB 大主题（BMW iDrive 8）上传激活均已实测通过。
 

@@ -902,18 +902,41 @@ final class AppModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let client = try self.makeThemeClient(host: host)
-                let result = try client.select(slot: slot,
-                                               expectedSeq: catalog.seq,
-                                               expectedCrc: target?.crc32 ?? 0,
-                                               enforceIdentity: true)
-                client.close()
+                defer { client.close() }
+                var activeSlot: Int?
+                do {
+                    let result = try client.select(slot: slot,
+                                                   expectedSeq: catalog.seq,
+                                                   expectedCrc: target?.crc32 ?? 0,
+                                                   enforceIdentity: true,
+                                                   timeout: 4.0)
+                    activeSlot = result.activeSlot
+                } catch let status as MthStatusError {
+                    throw status
+                } catch {
+                    // 切换只写小索引文件，若应答包偶发丢失，核对一次目录即可确认是否已切成功
+                    Thread.sleep(forTimeInterval: 0.35)
+                    if let check = try? client.catalog(), check.activeSlot == slot {
+                        self.ui {
+                            self.themeBusy = false
+                            self.catalog = check
+                            self.themeStage = "主题切换成功: 槽位 #\(slot)"
+                            self.log("切换槽位 #\(slot) -> 激活 #\(check.activeSlot)（目录核对确认）")
+                        }
+                        return
+                    }
+                    throw error
+                }
+                Thread.sleep(forTimeInterval: 0.35)
+                let fresh = try? client.catalog()
+                let resolved = fresh?.activeSlot ?? activeSlot ?? slot
                 self.ui {
                     self.themeBusy = false
-                    self.themeStage = result.activeSlot == slot
+                    if let fresh { self.catalog = fresh }
+                    self.themeStage = resolved == slot
                         ? "主题切换成功: 槽位 #\(slot)"
-                        : "切换未生效: 当前激活 #\(result.activeSlot)"
-                    self.log("切换槽位 #\(slot) -> 激活 #\(result.activeSlot)")
-                    self.refreshCatalog()
+                        : "切换未生效: 当前激活 #\(resolved)"
+                    self.log("切换槽位 #\(slot) -> 激活 #\(resolved)")
                 }
             } catch {
                 self.ui {
