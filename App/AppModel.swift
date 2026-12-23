@@ -29,7 +29,7 @@ enum FirmwareChoice: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .mios: return "mios-tft v1.6.3（米系主题）"
+        case .mios: return "mios-tft v1.6.4（米系主题）"
         case .stock: return "原厂 2.5.15 回滚包"
         case .custom: return "本地自定义固件"
         }
@@ -37,7 +37,7 @@ enum FirmwareChoice: String, CaseIterable, Identifiable {
 
     var shortTitle: String {
         switch self {
-        case .mios: return "米系 v1.6.3"
+        case .mios: return "米系 v1.6.4"
         case .stock: return "原厂回滚"
         case .custom: return "自定义"
         }
@@ -114,6 +114,10 @@ final class AppModel: ObservableObject {
     @Published var flashing = false
 
     // MARK: Themes
+    @Published var storage: MthClient.Storage?
+    @Published var storageEntries: [MthClient.DataEntry]?
+    @Published var storagePath: [String] = []
+    @Published var storageNote = "连接热点后查询容量，需要仪表固件 1.6.4 或兼容版本"
     @Published var catalog: MthClient.Catalog?
     @Published var themeStage = "主题传输状态: 待命"
     @Published var themeProgress: Double = 0
@@ -136,8 +140,8 @@ final class AppModel: ObservableObject {
     private var flashToken: CancelToken?
 
     static let miosAsset = FirmwareAsset(resourceName: "mios-tft",
-                                         expectedSize: 4_162_727,
-                                         expectedSha256: "8aaac7090f0c785706a96bac9c4d962c7eaa532520f1912975cf80536a6dd65b")
+                                         expectedSize: 4_164_709,
+                                         expectedSha256: "b768ebd6c8c1f6548fe09d09c4291ad35398a3693c1d1684caf54f4b3ef8eb1b")
     static let stockAsset = FirmwareAsset(resourceName: "Stock_TFT_2.5.15_FullAB_Rollback",
                                           expectedSize: 3_995_664,
                                           expectedSha256: "5e1ad2ce64c94f03183f2679c8ab5abc6c83dca2040d34332291b1be55db0a6a")
@@ -194,7 +198,7 @@ final class AppModel: ObservableObject {
         }
         session.start()
         savedKeyCount = keyStore.count()
-        log("miosflasher iOS v1.6.3 初始化完成")
+        log("miosflasher iOS v1.6.4 初始化完成")
         log(AppModel.hasBundledMios
             ? "内置固件 #1: mios-tft.bin (\(AppModel.miosAsset.expectedSize) B)"
             : "未内置 mios-tft.bin，请从本地导入固件")
@@ -293,7 +297,7 @@ final class AppModel: ObservableObject {
         scanStop()
         statusText = "正在连接 \(device.name)..."
         statusColor = Palette.blue
-        Task {
+        Task { @MainActor in
             do {
                 try await session.connect(device)
             } catch {
@@ -323,7 +327,7 @@ final class AppModel: ObservableObject {
         busy = false
         if let saved = keyStore.load(identifier: identity.serial), identity.savedKeyOnVehicle {
             log("检测到本机已保存密钥，尝试自动认证...")
-            Task {
+            Task { @MainActor in
                 do {
                     try await session.login(identity: identity, key: saved)
                 } catch {
@@ -344,7 +348,7 @@ final class AppModel: ObservableObject {
         busy = true
         statusText = "正在临时配对，请准备按车把键..."
         statusColor = Palette.amber
-        Task {
+        Task { @MainActor in
             do {
                 let key = try await session.pair(identity: identity)
                 self.keyStore.save(identifier: identity.serial, key: key)
@@ -365,7 +369,7 @@ final class AppModel: ObservableObject {
         statusText = "已认证连接 (Encryption2 就绪)"
         statusColor = Palette.green
         log("Encryption2 认证成功！正在探测 DIS 0x01 与 TFT 0x23 版本...")
-        Task {
+        Task { @MainActor in
             let versions = await session.probeVersions()
             self.tftVersionRaw = versions.tft
             self.disVersionRaw = versions.dis
@@ -395,11 +399,15 @@ final class AppModel: ObservableObject {
         }
         wifiBusy = true
         wifiStatus = "Wi-Fi 通道状态: 正在读取车机 Wi-Fi 参数..."
-        Task {
+        Task { @MainActor in
             do {
                 let info = try await session.readTftWifiInfo()
                 self.wifiInfo = info
-                self.tftIP = info.ip
+                if self.tftIP != info.ip {
+                    self.tftIP = info.ip
+                    self.invalidateStorage()
+                    self.storageNote = "连接热点后查询容量，需要仪表固件 1.6.4 或兼容版本"
+                }
                 self.tftPort = String(info.otaPort)
                 self.wifiStatus = "Wi-Fi 通道状态: 参数已读取，点「加入热点」连上车机 Wi-Fi，再点「测试连通」"
                 self.log("[Wi-Fi 信息] SSID: \(info.ssid.isEmpty ? "(空)" : info.ssid) | 密码: \(info.password.isEmpty ? "(空)" : info.password) | IP: \(info.ip) | 端口: \(info.otaPort)")
@@ -518,7 +526,7 @@ final class AppModel: ObservableObject {
         switch choice {
         case .mios:
             let data = try loadBundled(AppModel.miosAsset)
-            return (data, "米系 mios-tft v1.6.3")
+            return (data, "米系 mios-tft v1.6.4")
         case .stock:
             let data = try loadBundled(AppModel.stockAsset)
             return (data, "原厂 2.5.15 回滚包")
@@ -570,7 +578,7 @@ final class AppModel: ObservableObject {
     }
 
     func startFlash() {
-        guard !busy, !flashing else {
+        guard !busy, !flashing, !themeBusy else {
             log("[ERR] 当前有任务正在进行中，请稍候")
             return
         }
@@ -581,6 +589,8 @@ final class AppModel: ObservableObject {
         }
         let port = UInt16(tftPort.trimmingCharacters(in: .whitespaces)) ?? 16868
         let choice = firmwareChoice
+        invalidateStorage()
+        storageNote = "固件操作结束后请重新查询"
         flashing = true
         flashProgress = 0
         flashStage = "状态: 正在校验固件包..."
@@ -646,6 +656,8 @@ final class AppModel: ObservableObject {
         do {
             try udp.open(timeout: 2.0)
             _ = try MthClient(channel: udp).hello(timeout: probeTimeout)
+            // 探测通过后恢复与 Android 一致的 MAX_UDP_RETRIES = 5（DATA 3.75s / COMMIT 14s）
+            udp.attempts = 5
             log("主题通道: UDP 16869 已连通")
             return udp
         } catch {
@@ -675,9 +687,91 @@ final class AppModel: ObservableObject {
         return client
     }
 
+    enum StorageAction {
+        case query
+        case browse([String])
+        case clean(MthClient.Storage)
+    }
+
+    func manageStorage(_ action: StorageAction) {
+        let host = tftIP.trimmingCharacters(in: .whitespaces)
+        guard !themeBusy, !flashing, !wifiBusy else { return }
+        guard !host.isEmpty else {
+            storageNote = "请先在卡片 ② 读取仪表 Wi-Fi 参数并连接热点"
+            return
+        }
+        let isCleaning: Bool
+        switch action {
+        case .query:
+            isCleaning = false
+            invalidateStorage()
+            storageNote = "正在读取 /data 容量…"
+        case .clean(let expected):
+            guard storage == expected, expected.hasOrphans else { return }
+            isCleaning = true
+            invalidateStorage()
+            storageNote = "正在核对容量并清理 MiOS 残留…"
+        case .browse:
+            isCleaning = false
+            storageNote = "正在读取目录…"
+        }
+        themeBusy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let client = try self.makeThemeClient(host: host)
+                defer { client.close() }
+                switch action {
+                case .browse(let path):
+                    let items = try client.dataDirectory(path)
+                    self.ui {
+                        self.themeBusy = false
+                        guard self.tftIP.trimmingCharacters(in: .whitespaces) == host else { return }
+                        self.storagePath = path
+                        self.storageEntries = items
+                        self.storageNote = "只读目录 · \(items.count) 项"
+                    }
+                case .query, .clean:
+                    let result: MthClient.Storage
+                    if case .clean(let previous) = action {
+                        result = try client.cleanOrphans(expected: previous)
+                    } else {
+                        result = try client.storageInfo()
+                    }
+                    self.ui {
+                        self.themeBusy = false
+                        guard self.tftIP.trimmingCharacters(in: .whitespaces) == host else { return }
+                        self.storage = result
+                        self.storageNote = isCleaning
+                            ? "仪表报告已回收 \(result.reclaimedFiles) 个文件，共 \(result.reclaimedBytes) B"
+                            : "容量由仪表返回 · 本次查询未请求清理"
+                        self.log("\(self.storageNote) /data 总计 \(result.totalBytes) B，已用 \(result.usedBytes) B，可用 \(result.freeBytes) B，MiOS \(result.miosBytes) B，残留 \(result.orphanBytes) B")
+                    }
+                }
+            } catch {
+                self.ui {
+                    self.themeBusy = false
+                    let prefix = isCleaning ? "清理未确认，请重新查询容量。" : "读取失败。"
+                    self.storageNote = prefix + error.localizedDescription
+                    self.log("[ERR] \(self.storageNote)")
+                }
+            }
+        }
+    }
+
+    func handleTftIPChanged() {
+        invalidateStorage()
+        storageNote = "连接热点后查询容量，需要仪表固件 1.6.4 或兼容版本"
+    }
+
+    private func invalidateStorage() {
+        storage = nil
+        storageEntries = nil
+        storagePath = []
+    }
+
     func refreshCatalog() {
         let host = tftIP.trimmingCharacters(in: .whitespaces)
-        guard !host.isEmpty, !themeBusy else { return }
+        guard !host.isEmpty, !flashing, !themeBusy else { return }
         themeBusy = true
         themeStage = "主题传输状态: 正在查询 /data/mios 目录..."
         DispatchQueue.global(qos: .userInitiated).async {
@@ -738,7 +832,9 @@ final class AppModel: ObservableObject {
 
     func uploadTheme(builtinTheme: BuiltinTheme? = nil) {
         let host = tftIP.trimmingCharacters(in: .whitespaces)
-        guard !host.isEmpty, !themeBusy else { return }
+        guard !host.isEmpty, !flashing, !themeBusy else { return }
+        invalidateStorage()
+        storageNote = "主题变动后请重新查询容量"
         themeBusy = true
         themeProgress = 0
         themeStage = "正在准备主题包..."
@@ -794,7 +890,7 @@ final class AppModel: ObservableObject {
 
     func selectSlot(_ slot: Int) {
         let host = tftIP.trimmingCharacters(in: .whitespaces)
-        guard !host.isEmpty, !themeBusy, let catalog = catalog else { return }
+        guard !host.isEmpty, !flashing, !themeBusy, let catalog = catalog else { return }
         let target = catalog.slots.first { $0.slot == slot }
         themeBusy = true
         themeStage = "正在切换主题 -> 槽位 #\(slot) ..."
@@ -826,8 +922,10 @@ final class AppModel: ObservableObject {
 
     func deleteSlot(_ slot: Int) {
         let host = tftIP.trimmingCharacters(in: .whitespaces)
-        guard !host.isEmpty, !themeBusy, let catalog = catalog else { return }
+        guard !host.isEmpty, !flashing, !themeBusy, let catalog = catalog else { return }
         let target = catalog.slots.first { $0.slot == slot }
+        invalidateStorage()
+        storageNote = "主题变动后请重新查询容量"
         themeBusy = true
         themeStage = "正在删除槽位 #\(slot) ..."
         DispatchQueue.global(qos: .userInitiated).async {

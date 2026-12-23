@@ -24,6 +24,8 @@ public final class MthClient {
         case abort = 19
         case select = 32
         case delete = 33
+        case fsStat = 48
+        case fsList = 49
     }
 
     public struct SlotInfo: Identifiable {
@@ -377,5 +379,99 @@ public final class MthClient {
     private static func boundedCString(_ bytes: [UInt8]) -> String? {
         guard let end = bytes.firstIndex(of: 0) else { return nil }
         return String(decoding: bytes[0..<end], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+extension MthClient {
+    public struct Storage: Equatable {
+        public let totalBytes, freeBytes, usedBytes, miosBytes, orphanBytes: Int
+        public let blockSize, miosFiles, orphanFiles, reclaimedBytes, reclaimedFiles: Int
+        public var hasOrphans: Bool { orphanBytes > 0 || orphanFiles > 0 }
+    }
+
+    public struct DataEntry: Identifiable {
+        public let name: String
+        public let size: Int
+        public let isDirectory: Bool
+        public let tag: UInt8
+        public var id: String { name }
+    }
+
+    public func storageInfo() throws -> Storage {
+        try storageRequest(clean: false)
+    }
+
+    /// Require a fresh matching snapshot on the same channel before sending
+    /// the firmware's orphan collection request. Never delete by file name.
+    public func cleanOrphans(expected: Storage) throws -> Storage {
+        guard expected.hasOrphans, try storageInfo() == expected else {
+            throw NinebotError.validation("存储信息已变化或没有残留，请重新查询")
+        }
+        return try storageRequest(clean: true)
+    }
+
+    private func storageRequest(clean: Bool) throws -> Storage {
+        let r: [UInt8]
+        do {
+            r = try rpc(.fsStat, slot: clean ? 1 : 0, timeout: clean ? 14 : 4)
+        } catch let error as MthStatusError where error.status == 1 {
+            throw NinebotError.validation("仪表不支持容量查询，请确认已安装 MiOS 1.6.4 或兼容固件")
+        }
+        guard r.count >= 48, (24...(r.count - 24)).contains(Int(r.u32le(at: 16))) else {
+            throw NinebotError.transport("仪表容量回包不完整")
+        }
+        func value(_ i: Int) -> Int { Int(r.u32le(at: i)) }
+        let info = Storage(totalBytes: value(24), freeBytes: value(28), usedBytes: value(32),
+                           miosBytes: value(36), orphanBytes: value(40),
+                           blockSize: Int(r[44]) + 256 * Int(r[45]), miosFiles: Int(r[46]),
+                           orphanFiles: Int(r[47]), reclaimedBytes: clean ? value(12) : 0,
+                           reclaimedFiles: clean ? Int(r[6]) : 0)
+        guard info.totalBytes > 0, info.freeBytes <= info.totalBytes,
+              info.usedBytes <= info.totalBytes else {
+            throw NinebotError.transport("仪表未返回有效容量")
+        }
+        return info
+    }
+
+    /// Components come only from directory responses. This is metadata only.
+    public func dataDirectory(_ components: [String]) throws -> [DataEntry] {
+        func valid(_ name: String) -> Bool {
+            !name.isEmpty && name != "." && name != ".." && !name.contains("/")
+                && !name.contains("\\") && !name.contains("\0") && name.utf8.count <= 64
+        }
+        let path = (["", "data"] + components).joined(separator: "/")
+        guard components.allSatisfy(valid), path.utf8.count <= 255 else {
+            throw NinebotError.validation("目录名无效或路径过长")
+        }
+        let payload = Array(path.utf8) + [UInt8(0)]
+        var entries = [DataEntry]()
+        var names = Set<String>()
+        var offset = 0
+        for _ in 0..<64 {
+            let r = try rpc(.fsList, slot: 0, offset: offset, length: 4, payload: payload)
+            let count = Int(r.u32le(at: 12))
+            let length = Int(r.u32le(at: 16))
+            guard count <= 4, length >= count * 72, length <= r.count - 24 else {
+                throw NinebotError.transport("目录回包不完整")
+            }
+            for i in 0..<count {
+                let base = 24 + i * 72
+                let raw = r[(base + 8)..<(base + 72)].prefix { $0 != 0 }
+                guard let name = String(bytes: raw, encoding: .utf8), valid(name) else { continue }
+                guard names.insert(name).inserted else {
+                    throw NinebotError.transport("目录分页重复，请重新读取")
+                }
+                entries.append(DataEntry(name: name, size: Int(r.u32le(at: base)),
+                                         isDirectory: r[base + 4] != 0, tag: r[base + 5]))
+            }
+            if r[6] == 0 || count == 0 {
+                return entries.sorted {
+                    if $0.isDirectory != $1.isDirectory { return $0.isDirectory }
+                    return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                }
+            }
+            offset += count
+        }
+        throw NinebotError.transport("目录超过 64 页，无法完整显示")
     }
 }

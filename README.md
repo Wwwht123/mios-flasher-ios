@@ -1,10 +1,16 @@
 # MIOS Flasher · iOS（九号 TFT 2.5.15「米系」仪表固件 / 主题刷写器）
 
-把 Android 版 `miosflasher_v1.6.3.apk`（`com.mios.flasher`，来自 [ninebot-tft-miui-firmware](https://github.com/ampm801031-ux/ninebot-tft-miui-firmware)）**完整逆向后重写为 Swift/SwiftUI 的 iOS 实现**，协议层与 Android 原实现逐字节一致，由 GitHub Actions 云端编译产出**未签名 IPA**。
+## 1.6.4 Build 17 · 仪表存储测试版
+
+基于原有 iOS 1.6.3 客户端，适配 [MiOS 1.6.4](https://github.com/ampm801031-ux/ninebot-tft-miui-firmware/releases/tag/v1.6.4) 的存储管理。需要支持新接口的仪表固件，更新手机应用不会自动升级仪表。
+
+停车后连接车辆热点，在卡片 ④ 选择「查询容量」。查看总容量、已用、可用、MiOS 文件和可清理残留。再点「浏览目录」查看文件名和大小。文件浏览只读，不支持删除原厂资源或非 MiOS 文件。目录项大小不能用来代替分区空间统计。
+
+「清理 MiOS 残留」仅在仪表报告有残留时开放。确认后重新核对统计，再由固件回收未引用文件。未收到应答时请先重新查询，不要连续操作。固件也会在开机及上传前自行清理，因此首次读数可能已反映回收后的状态。此版本尚未进行实车验证。
 
 > 只用于自己车辆仪表的固件升级与主题维护。刷机有风险，请确认 TFT 版本为 **2.5.15（0x025F）** 再操作。
 >
-> **Git 历史中不包含第三方固件包与主题包**（云端构建时会从上游 v1.6.3 Release 临时下载并打进入 IPA）（`mios-tft.bin`、原厂回滚包、`xiaomi_os.ntm` / `eva_system01.ntm` 等均已移除且不进入 Git 历史），请自行从官方 APK / Release 提取后通过 App 的「导入本地固件 / 本地主题」加载，或自行放入 `App/Resources/` 本地构建。
+> **Git 历史中不包含第三方固件包与主题包**（云端构建时会从上游 v1.6.4 Release 临时下载并打进入 IPA）（`mios-tft.bin`、原厂回滚包、`xiaomi_os.ntm` / `eva_system01.ntm` 等均已移除且不进入 Git 历史），请自行从官方 APK / Release 提取后通过 App 的「导入本地固件 / 本地主题」加载，或自行放入 `App/Resources/` 本地构建。
 
 ---
 
@@ -145,7 +151,7 @@ swift test
 2. **读取 Wi-Fi 参数**：点「通过蓝牙读取车机 Wi-Fi 参数」，会拿到车机热点 SSID / 密码 / IP / 端口。
 3. **加入热点**：系统设置 → 无线局域网 → 选择该 SSID（iOS 限制，无法自动加入）→ 回 App 点「测试连通」。
 4. **刷固件**：选包（米系 / 原厂回滚 / 本地导入）→「校验固件包」看分区表 →「开始刷机」。
-5. **管主题**：卡片 ④「刷新目录」→ 上传 `.ntm`（v1.6.3 内置 `xiaomi_os.ntm` 小米澎湃 OS · 光域 / `eva_system01.ntm` / `bmw_id8.ntm` / `ktm_track_big.ntm`）→ 切换 / 删除槽位。
+5. **管主题**：卡片 ④「刷新目录」→ 上传 `.ntm`（v1.6.4 内置 `xiaomi_os.ntm` 小米澎湃 OS · 光域 / `eva_system01.ntm` / `bmw_id8.ntm` / `ktm_track_big.ntm`）→ 切换 / 删除槽位。
 
 ### 未签名 IPA 怎么装
 
@@ -173,9 +179,9 @@ swift test
 
 ---
 
-## 7. 同步上游更新（上游仓库已到 v1.6.3）
+## 7. 同步上游更新（上游仓库已到 v1.6.4）
 
-上游每发一版，按下面四步同步即可，本仓库已按此流程对齐到 **v1.6.3**：
+上游每发一版，按下面四步同步即可，本仓库已按此流程对齐到 **v1.6.4**：
 
 1. **拉新包**：`gh release download <tag> --repo ampm801031-ux/ninebot-tft-miui-firmware`，拿到新 APK 与新资产。
 2. **判协议是否变了**：`jadx -d src --no-res <apk>`，与上一版反编译结果比对
@@ -184,6 +190,21 @@ swift test
    （jadx 偶尔会把某些方法判为"Method not decompiled"，那是反编译失败不是改动，用 `--fallback` 或比对字面量/常量确认。）
 3. **换本地内置资源（可选）**：`unzip -p <apk> assets/xxx > App/Resources/xxx`，并更新 `AppModel.miosAsset` 的 `expectedSize` / `expectedSha256` 与界面版本文案。`App/Resources/*.bin|*.ntm` 已被 `.gitignore` 忽略，只留在本地，不要提交。
 4. **验证 + 云编译**：`swift test`（核心层）→ 推送 → 等 macos-15 Actions → `gh release upload` 更新资产。
+
+### v1.6.4 同步与实车修复记录（2026-12-23，Build 17）
+
+| 项目 | v1.6.3 | v1.6.4 |
+| --- | --- | --- |
+| `mios-tft.bin` | 4,162,727 B / `8aaac709…` | **4,164,709 B / `b768ebd6…`** |
+| `xiaomi_os.ntm` | 886,664 B / `a2c3bc11…` | **892,132 B / `dbd98ab1…`** |
+| `eva_system01.ntm` | 463,316 B / `9014288d…` | 未变 |
+| `bmw_id8.ntm` | 950,664 B / `d0bfc31a…` | 未变 |
+| `ktm_track_big.ntm` | 482,000 B / `de5bf4ad…` | 未变 |
+| 原厂 2.5.15 回滚包 | 3,995,664 B / `5e1ad2ce…` | 未变 |
+| 新增协议与 UI | — | 对齐上游 APK 新增 `MTH_OP_FS_STAT (48)` / `MTH_OP_FS_LIST (49)` 与错误码 `NOSPC (8)` / `NOMEM (9)`；新增「仪表存储 · /data」面板（容量查询、只读目录浏览、带快照核对与二次确认的「清理 MiOS 残留」；刻意不接入任意文件删除 `FS_DELETE (50)` 以防误删原厂文件） |
+| 实车问题修复 | — | 1. **修复读取 Wi-Fi 参数时界面冻死**：补全 `AppModel` 中 5 处 BLE/Wi-Fi `Task` 的 `@MainActor`，移除 `@Published var tftIP` 的嵌套 `didSet` 改为 `.onChange`；<br>2. **修复大主题 UDP 频断与 COMMIT 假报错**：`openThemeChannel` 在 UDP 探测（`attempts=2`）通过后恢复为与 Android 一致的 `attempts=5`（DATA 3.75s / COMMIT 14s）；<br>3. **CI 优化**：使用 `macos-15-intel`、跳过 `brew update`、增加同分支 `concurrency` 防排队超时 |
+
+> v1.6.4 实车验证通过：蓝牙认证、Wi-Fi 参数读取、1.6.4 固件 OTA 刷写、`/data` 容量查询（12.98 MiB）与目录浏览、950 KB 大主题（BMW iDrive 8）上传激活均已实测通过。
 
 ### v1.6.3 同步记录（2026-12-22）
 

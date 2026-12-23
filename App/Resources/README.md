@@ -4,8 +4,8 @@
 
 - `mios-tft.bin`
 - `Stock_TFT_2.5.15_FullAB_Rollback.bin`
-- `xiaomi_os.ntm`（v1.6.3 置顶，小米澎湃 OS · 光域）
-- `eva_system01.ntm`（v1.6.3）
+- `xiaomi_os.ntm`（v1.6.4 置顶，小米澎湃 OS · 光域）
+- `eva_system01.ntm`（v1.6.4）
 - `bmw_id8.ntm`（BMW iDrive 8 主题）
 - `ktm_track_big.ntm`（KTM 赛道主题）
 
