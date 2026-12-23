@@ -1,6 +1,6 @@
 workflows:
-  mios-flasher-v164:
-    name: MiOS Flasher iOS v1.6.4 (Mac mini M2)
+  mios-flasher-v165:
+    name: MiOS Flasher iOS v1.6.5 (Mac mini M2)
     instance_type: mac_mini_m2
     max_build_duration: 30
     environment:
@@ -9,21 +9,21 @@ workflows:
         HOMEBREW_NO_AUTO_UPDATE: "1"
         HOMEBREW_NO_INSTALL_CLEANUP: "1"
     scripts:
-      - name: Fetch bundled MIOS assets from upstream v1.6.4
+      - name: Fetch bundled MIOS assets from upstream v1.6.5
         script: |
           set -euo pipefail
           mkdir -p App/Resources
-          curl -fsSL -o /tmp/miosflasher_v1.6.4.apk \
-            https://github.com/ampm801031-ux/ninebot-tft-miui-firmware/releases/download/v1.6.4/miosflasher_v1.6.4.apk
-          echo "394c8e75808443e3c831aacf9e3702f40e1bd0213185824d7b5b252ff4fd3028  /tmp/miosflasher_v1.6.4.apk" | shasum -a 256 -c -
-          unzip -j -o /tmp/miosflasher_v1.6.4.apk 'assets/*' -d App/Resources
+          curl -fsSL -o /tmp/miosflasher_v1.6.5.apk \
+            https://github.com/ampm801031-ux/ninebot-tft-miui-firmware/releases/download/v1.6.5/miosflasher_v1.6.5.apk
+          echo "10e08fc8f4f8fbbc03d38a00b12a06fab513d309c761308e2a23b044a8d14b6a  /tmp/miosflasher_v1.6.5.apk" | shasum -a 256 -c -
+          unzip -j -o /tmp/miosflasher_v1.6.5.apk 'assets/*' -d App/Resources
           cat > /tmp/asset.sha256 <<'SUMS'
-          b768ebd6c8c1f6548fe09d09c4291ad35398a3693c1d1684caf54f4b3ef8eb1b  App/Resources/mios-tft.bin
+          7a0cba320f928dc5d0cdc5b36ca7c8ef03cbc5890dc847d625c4c6dfd9bfa3ed  App/Resources/mios-tft.bin
           5e1ad2ce64c94f03183f2679c8ab5abc6c83dca2040d34332291b1be55db0a6a  App/Resources/Stock_TFT_2.5.15_FullAB_Rollback.bin
-          9014288daf28ea9e7b53bc39df85cc0720cd0a70a237209e0b73a52d73f2bb2b  App/Resources/eva_system01.ntm
-          d0bfc31a0dbbd896e9b9138dab099427e02b62e765ee2d4c56b428e2db511f1a  App/Resources/bmw_id8.ntm
-          de5bf4ad90fb6c656d62e5077027c0d66138dc281a2187200bc4c33e960a2e05  App/Resources/ktm_track_big.ntm
-          dbd98ab171376251f106c8e0ec080d829871a7942333c258a0b1ed1da703916e  App/Resources/xiaomi_os.ntm
+          e80ea5e6d96458d6ef809e499b2cd52168902905ed93574c370896fc480f5860  App/Resources/eva_system01.ntm
+          ba476951b4cdb0fc5dbadf4d528b89354e91f66129dd672a3a47207de6c5fc71  App/Resources/bmw_id8.ntm
+          422d723a6f079c358e5a325cbe1919559d1780c13b4090e8a6d898f03e87c565  App/Resources/ktm_track_big.ntm
+          73e8eac8f5a917b805d7e597a60b93c493f5386ce80bf4c7a3b2daa2106a2111  App/Resources/xiaomi_os.ntm
           SUMS
           shasum -a 256 -c /tmp/asset.sha256
           cp App/Resources/mios-tft.bin App/Resources/*.ntm Packages/MiOSFlasherCore/Tests/MiOSFlasherCoreTests/Fixtures/
