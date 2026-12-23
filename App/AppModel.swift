@@ -858,14 +858,19 @@ final class AppModel: ObservableObject {
                 let package = try NtmPackage.validate(data)
                 self.ui { self.log("主题包校验通过: \(package.displayLabel) | \(package.totalBytes) B | CRC 0x\(String(format: "%08X", package.fullCrc32))") }
                 let client = try self.makeThemeClient(host: host)
+                defer { client.close() }
+                var lastProgressTick: TimeInterval = 0
                 let slot = try client.upload(package, data: data, autoActivate: true) { offset, total, message in
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let isDataTick = message.hasPrefix("已上传 ") && offset > 0 && offset < total
+                    if isDataTick && (now - lastProgressTick) < 0.06 { return }
+                    lastProgressTick = now
                     self.ui {
                         self.themeProgress = total > 0 ? Double(offset) / Double(total) : 0
                         self.themeStage = "\(message)"
                     }
                 }
                 let catalog = try client.catalog()
-                client.close()
                 let matched = catalog.slots.contains { $0.used && $0.slot == slot && $0.crc32 == package.fullCrc32 }
                 self.ui {
                     self.themeBusy = false
@@ -931,16 +936,27 @@ final class AppModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let client = try self.makeThemeClient(host: host)
+                defer { client.close() }
                 try client.delete(slot: slot,
                                   expectedSeq: catalog.seq,
                                   expectedCrc: target?.crc32 ?? 0,
                                   enforceIdentity: true)
-                client.close()
+                self.ui {
+                    self.themeStage = "已删除外部主题: 槽位 #\(slot)，正在刷新目录..."
+                    self.log("删除槽位 #\(slot)")
+                }
+                // 复用当前通道并稍等车机完成 Flash 同步，避免立即重连撞车卡住刷新
+                Thread.sleep(forTimeInterval: 0.35)
+                let fresh = try? client.catalog()
                 self.ui {
                     self.themeBusy = false
-                    self.themeStage = "已删除外部主题: 槽位 #\(slot)"
-                    self.log("删除槽位 #\(slot)")
-                    self.refreshCatalog()
+                    if let fresh {
+                        self.catalog = fresh
+                        self.themeStage = "已删除槽位 #\(slot)（当前激活: \(fresh.activeSlot == MthClient.builtinSlot ? "内置主题" : "槽位 #\(fresh.activeSlot)")）"
+                        self.log("目录刷新: 激活=\(fresh.activeSlot) seq=\(fresh.seq) 上限=\(fresh.maxThemeBytes) B")
+                    } else {
+                        self.themeStage = "已删除槽位 #\(slot)，请点「刷新目录」同步列表"
+                    }
                 }
             } catch {
                 self.ui {
