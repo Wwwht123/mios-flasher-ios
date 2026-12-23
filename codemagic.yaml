@@ -1,0 +1,86 @@
+workflows:
+  mios-flasher-v164:
+    name: MiOS Flasher iOS v1.6.4 (Mac mini M2)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    scripts:
+      - name: Fetch bundled MIOS assets from upstream v1.6.4
+        script: |
+          set -euo pipefail
+          mkdir -p App/Resources
+          curl -fsSL -o /tmp/miosflasher_v1.6.4.apk \
+            https://github.com/ampm801031-ux/ninebot-tft-miui-firmware/releases/download/v1.6.4/miosflasher_v1.6.4.apk
+          echo "394c8e75808443e3c831aacf9e3702f40e1bd0213185824d7b5b252ff4fd3028  /tmp/miosflasher_v1.6.4.apk" | shasum -a 256 -c -
+          unzip -j -o /tmp/miosflasher_v1.6.4.apk 'assets/*' -d App/Resources
+          cat > /tmp/asset.sha256 <<'SUMS'
+          b768ebd6c8c1f6548fe09d09c4291ad35398a3693c1d1684caf54f4b3ef8eb1b  App/Resources/mios-tft.bin
+          5e1ad2ce64c94f03183f2679c8ab5abc6c83dca2040d34332291b1be55db0a6a  App/Resources/Stock_TFT_2.5.15_FullAB_Rollback.bin
+          9014288daf28ea9e7b53bc39df85cc0720cd0a70a237209e0b73a52d73f2bb2b  App/Resources/eva_system01.ntm
+          d0bfc31a0dbbd896e9b9138dab099427e02b62e765ee2d4c56b428e2db511f1a  App/Resources/bmw_id8.ntm
+          de5bf4ad90fb6c656d62e5077027c0d66138dc281a2187200bc4c33e960a2e05  App/Resources/ktm_track_big.ntm
+          dbd98ab171376251f106c8e0ec080d829871a7942333c258a0b1ed1da703916e  App/Resources/xiaomi_os.ntm
+          SUMS
+          shasum -a 256 -c /tmp/asset.sha256
+          cp App/Resources/mios-tft.bin App/Resources/*.ntm Packages/MiOSFlasherCore/Tests/MiOSFlasherCoreTests/Fixtures/
+          ls -lh App/Resources
+
+      - name: Install XcodeGen & run core protocol tests
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          swift --version
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          (cd Packages/MiOSFlasherCore && swift test --parallel)
+          xcodegen generate
+
+      - name: Build & package unsigned / ad-hoc IPAs
+        script: |
+          set -euo pipefail
+          xcodebuild \
+            -project MiOSFlasher.xcodeproj \
+            -scheme MiOSFlasher \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            build
+
+          APP_PATH="$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -type d | head -n1)"
+          rm -rf out adhoc adhoc-hotspot
+          mkdir -p out/Payload adhoc/Payload adhoc-hotspot/Payload
+
+          cp -R "$APP_PATH" out/Payload/
+          (cd out && zip -X -qry MiOSFlasher-1.6.4-unsigned.ipa Payload)
+
+          cp -R "out/Payload/MiOSFlasher.app" adhoc/Payload/
+          codesign --force --sign - --deep --timestamp=none "adhoc/Payload/MiOSFlasher.app"
+          (cd adhoc && zip -X -qry MiOSFlasher-1.6.4-adhoc.ipa Payload)
+
+          cp -R "out/Payload/MiOSFlasher.app" adhoc-hotspot/Payload/
+          codesign --force --sign - --deep --timestamp=none \
+            --entitlements Support/MiOSFlasher.entitlements "adhoc-hotspot/Payload/MiOSFlasher.app"
+          (cd adhoc-hotspot && zip -X -qry MiOSFlasher-1.6.4-adhoc-hotspot.ipa Payload)
+
+          for IPA in out/MiOSFlasher-1.6.4-unsigned.ipa adhoc/MiOSFlasher-1.6.4-adhoc.ipa adhoc-hotspot/MiOSFlasher-1.6.4-adhoc-hotspot.ipa; do
+            if unzip -l "$IPA" | grep -q '__MACOSX'; then
+              echo "Error: $IPA contains __MACOSX"; exit 1
+            fi
+          done
+          ls -lh out/*.ipa adhoc/*.ipa adhoc-hotspot/*.ipa
+    artifacts:
+      - out/*.ipa
+      - adhoc/*.ipa
+      - adhoc-hotspot/*.ipa
