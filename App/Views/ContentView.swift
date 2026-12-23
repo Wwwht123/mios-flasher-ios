@@ -546,10 +546,34 @@ struct OtaCard: View {
             LocalFileList(ext: "bin", asTheme: false)
 
             KeyValueRow(key: "当前包", value: choiceTitle)
-            Text(model.flashStage)
-                .font(.system(size: 11))
-                .foregroundColor(Palette.text)
+            if model.flashStage.hasPrefix("校验通过") || model.flashStage.contains("刷机指令已完成") {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12))
+                    Text(model.flashStage)
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundColor(Palette.green)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Palette.green.opacity(0.14)))
+            } else if model.flashStage.contains("失败") {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                    Text(model.flashStage)
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundColor(Palette.red)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Palette.red.opacity(0.14)))
+            } else {
+                Text(model.flashStage)
+                    .font(.system(size: 11))
+                    .foregroundColor(Palette.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
 
             if model.flashing || model.flashProgress > 0 {
                 ProgressView(value: model.flashProgress)

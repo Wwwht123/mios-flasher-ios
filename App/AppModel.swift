@@ -564,7 +564,7 @@ final class AppModel: ObservableObject {
                 let info = try FirmwareValidator.validate(data)
                 let partitionLines = info.partitions.map { "\($0.name): \($0.size) B, md5=\(Hex.encode($0.md5))" }
                 self.ui {
-                    self.flashStage = "包信息: \(label) | 版本 \(info.versionLabel) | \(info.totalBytes) B"
+                    self.flashStage = "校验通过: \(label) | 版本 \(info.versionLabel) | \(info.totalBytes) B"
                     self.log("固件包校验通过: \(label), fwVer=\(info.firmwareVersion), 总长 \(info.totalBytes) B")
                     for line in partitionLines { self.log("  · \(line)") }
                 }
