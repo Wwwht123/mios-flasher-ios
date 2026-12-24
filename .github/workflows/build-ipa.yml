@@ -1,13 +1,19 @@
 name: Build unsigned IPA
+# Keep the release title in sync with project.yml and bundled assets.
+run-name: "MiOS Flasher iOS v1.6.5｜Build 18｜全屏主题管理与大主题稳态"
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/mios-164-storage]
     tags: ["v*"]
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -17,22 +23,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Fetch bundled MIOS assets from upstream v1.6.3
+      - name: Fetch bundled MIOS assets from upstream v1.6.5
         run: |
           set -euo pipefail
           mkdir -p App/Resources
-          curl -fsSL -o /tmp/miosflasher_v1.6.3.apk \
-            https://github.com/ampm801031-ux/ninebot-tft-miui-firmware/releases/download/v1.6.3/miosflasher_v1.6.3.apk
-          unzip -j -o /tmp/miosflasher_v1.6.3.apk 'assets/*' -d App/Resources
+          curl -fsSL -o /tmp/miosflasher_v1.6.5.apk \
+            https://github.com/ampm801031-ux/ninebot-tft-miui-firmware/releases/download/v1.6.5/miosflasher_v1.6.5.apk
+          echo "10e08fc8f4f8fbbc03d38a00b12a06fab513d309c761308e2a23b044a8d14b6a  /tmp/miosflasher_v1.6.5.apk" | sha256sum -c -
+          unzip -j -o /tmp/miosflasher_v1.6.5.apk 'assets/*' -d App/Resources
           cat > /tmp/asset.sha256 <<'SUMS'
-          8aaac7090f0c785706a96bac9c4d962c7eaa532520f1912975cf80536a6dd65b  App/Resources/mios-tft.bin
+          7a0cba320f928dc5d0cdc5b36ca7c8ef03cbc5890dc847d625c4c6dfd9bfa3ed  App/Resources/mios-tft.bin
           5e1ad2ce64c94f03183f2679c8ab5abc6c83dca2040d34332291b1be55db0a6a  App/Resources/Stock_TFT_2.5.15_FullAB_Rollback.bin
-          9014288daf28ea9e7b53bc39df85cc0720cd0a70a237209e0b73a52d73f2bb2b  App/Resources/eva_system01.ntm
-          d0bfc31a0dbbd896e9b9138dab099427e02b62e765ee2d4c56b428e2db511f1a  App/Resources/bmw_id8.ntm
-          de5bf4ad90fb6c656d62e5077027c0d66138dc281a2187200bc4c33e960a2e05  App/Resources/ktm_track_big.ntm
-          a2c3bc11779e8335fd0f62eded534e67062fa252ba4404d7ba689531d86a44cb  App/Resources/xiaomi_os.ntm
+          e80ea5e6d96458d6ef809e499b2cd52168902905ed93574c370896fc480f5860  App/Resources/eva_system01.ntm
+          ba476951b4cdb0fc5dbadf4d528b89354e91f66129dd672a3a47207de6c5fc71  App/Resources/bmw_id8.ntm
+          422d723a6f079c358e5a325cbe1919559d1780c13b4090e8a6d898f03e87c565  App/Resources/ktm_track_big.ntm
+          73e8eac8f5a917b805d7e597a60b93c493f5386ce80bf4c7a3b2daa2106a2111  App/Resources/xiaomi_os.ntm
           SUMS
           sha256sum -c /tmp/asset.sha256
+          cp App/Resources/mios-tft.bin App/Resources/*.ntm Packages/MiOSFlasherCore/Tests/MiOSFlasherCoreTests/Fixtures/
           ls -lh App/Resources
 
       - name: Show toolchain
@@ -42,8 +50,9 @@ jobs:
 
       - name: Install XcodeGen
         run: |
-          brew update >/dev/null 2>&1 || true
-          brew install xcodegen
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+          fi
 
       - name: Core protocol tests (MiOSFlasherCore)
         working-directory: Packages/MiOSFlasherCore
@@ -77,12 +86,19 @@ jobs:
           echo "APP_PATH=$APP_PATH"
           echo "==> 包内布局（应全部位于 .app 根目录）"
           find "$APP_PATH" -maxdepth 1 -mindepth 1 | sort
+          VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP_PATH/Info.plist")"
+          BUILD="$(plutil -extract CFBundleVersion raw "$APP_PATH/Info.plist")"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_DATE="$(TZ=Asia/Shanghai date +%Y%m%d)"
+          BUILD_TAG="gh${GITHUB_RUN_NUMBER}"
+          IPA_TAG="${VERSION}-b${BUILD}-${BUILD_DATE}-${BUILD_TAG}-${SHORT_SHA}"
+          echo "IPA_TAG=${IPA_TAG}" >> "$GITHUB_ENV"
           rm -rf out && mkdir -p out/Payload
           cp -R "$APP_PATH" out/Payload/
           cd out
           # -X：不要写入 macOS 扩展属性/AppleDouble，避免签名工具把 __MACOSX 当资源
-          zip -X -qry MiOSFlasher-1.6.3-unsigned.ipa Payload
-          ls -lh MiOSFlasher-1.6.3-unsigned.ipa
+          zip -X -qry "MiOSFlasher-${IPA_TAG}-unsigned.ipa" Payload
+          ls -lh "MiOSFlasher-${IPA_TAG}-unsigned.ipa"
 
       - name: Ad-hoc sign (adds LC_CODE_SIGNATURE + _CodeSignature/CodeResources)
         run: |
@@ -96,8 +112,8 @@ jobs:
           echo "==> CodeResources"
           ls -l "$APP/_CodeSignature"
           cd adhoc
-          zip -X -qry MiOSFlasher-1.6.3-adhoc.ipa Payload
-          ls -lh MiOSFlasher-1.6.3-adhoc.ipa
+          zip -X -qry "MiOSFlasher-${IPA_TAG}-adhoc.ipa" Payload
+          ls -lh "MiOSFlasher-${IPA_TAG}-adhoc.ipa"
 
       - name: Ad-hoc sign with HotspotConfiguration entitlement (可选变体)
         run: |
@@ -112,13 +128,13 @@ jobs:
           echo "==> entitlements"
           codesign -d --entitlements :- "$APP" 2>/dev/null
           cd adhoc-hotspot
-          zip -X -qry MiOSFlasher-1.6.3-adhoc-hotspot.ipa Payload
-          ls -lh MiOSFlasher-1.6.3-adhoc-hotspot.ipa
+          zip -X -qry "MiOSFlasher-${IPA_TAG}-adhoc-hotspot.ipa" Payload
+          ls -lh "MiOSFlasher-${IPA_TAG}-adhoc-hotspot.ipa"
 
       - name: Verify both IPAs
         run: |
           set -euo pipefail
-          for IPA in out/MiOSFlasher-1.6.3-unsigned.ipa adhoc/MiOSFlasher-1.6.3-adhoc.ipa; do
+          for IPA in "out/MiOSFlasher-${IPA_TAG}-unsigned.ipa" "adhoc/MiOSFlasher-${IPA_TAG}-adhoc.ipa"; do
             echo "===== $IPA"
             unzip -l "$IPA"
             if unzip -l "$IPA" | grep -q '__MACOSX'; then
@@ -126,24 +142,24 @@ jobs:
             fi
           done
           echo "==> ad-hoc 包必须含 _CodeSignature"
-          unzip -l adhoc/MiOSFlasher-1.6.3-adhoc.ipa | grep -q '_CodeSignature/CodeResources' || { echo "::error::缺少 CodeResources"; exit 1; }
+          unzip -l "adhoc/MiOSFlasher-${IPA_TAG}-adhoc.ipa" | grep -q '_CodeSignature/CodeResources' || { echo "::error::缺少 CodeResources"; exit 1; }
           echo "OK"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: MiOSFlasher-ipa
+          name: MiOSFlasher-ipa-${{ env.IPA_TAG }}
           path: |
-            out/MiOSFlasher-1.6.3-unsigned.ipa
-            adhoc/MiOSFlasher-1.6.3-adhoc.ipa
+            out/*.ipa
+            adhoc/*.ipa
           retention-days: 90
           if-no-files-found: error
 
       - name: Upload hotspot variant
         uses: actions/upload-artifact@v4
         with:
-          name: MiOSFlasher-ipa-hotspot
-          path: adhoc-hotspot/MiOSFlasher-1.6.3-adhoc-hotspot.ipa
+          name: MiOSFlasher-ipa-hotspot-${{ env.IPA_TAG }}
+          path: adhoc-hotspot/*.ipa
           retention-days: 90
           if-no-files-found: error
 
@@ -152,6 +168,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            out/MiOSFlasher-1.6.3-unsigned.ipa
-            adhoc/MiOSFlasher-1.6.3-adhoc.ipa
-            adhoc-hotspot/MiOSFlasher-1.6.3-adhoc-hotspot.ipa
+            out/*.ipa
+            adhoc/*.ipa
+            adhoc-hotspot/*.ipa

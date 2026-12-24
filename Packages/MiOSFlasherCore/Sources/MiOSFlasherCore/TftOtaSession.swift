@@ -7,6 +7,31 @@ public final class TftOtaSession {
         public let packetIndex: Int
         public let totalPackets: Int
         public let bytesPerSecond: Double
+        public let sentBytes: Int
+        public let totalBytes: Int
+        public let elapsedSeconds: TimeInterval
+        public let retryCount: Int
+        public let batchAck: Int
+
+        public init(percent: Int,
+                    packetIndex: Int,
+                    totalPackets: Int,
+                    bytesPerSecond: Double,
+                    sentBytes: Int = 0,
+                    totalBytes: Int = 0,
+                    elapsedSeconds: TimeInterval = 0,
+                    retryCount: Int = 0,
+                    batchAck: Int = 1) {
+            self.percent = percent
+            self.packetIndex = packetIndex
+            self.totalPackets = totalPackets
+            self.bytesPerSecond = bytesPerSecond
+            self.sentBytes = sentBytes
+            self.totalBytes = totalBytes
+            self.elapsedSeconds = elapsedSeconds
+            self.retryCount = retryCount
+            self.batchAck = batchAck
+        }
     }
 
     public static let chunkSize = 128
@@ -58,8 +83,20 @@ public final class TftOtaSession {
         let startIndex = packetIndex
         let startTime = Date()
         var retryCount = 0
+        var totalRetries = 0
         var lastPercent = -1
         var lastReport = Date.distantPast
+
+        let initialSentBytes = Swift.min(firmware.count, packetIndex * TftOtaSession.chunkSize)
+        progress(Progress(percent: Swift.min(99, packetIndex * 100 / Swift.max(1, totalPackets)),
+                          packetIndex: packetIndex,
+                          totalPackets: totalPackets,
+                          bytesPerSecond: 0,
+                          sentBytes: initialSentBytes,
+                          totalBytes: firmware.count,
+                          elapsedSeconds: 0,
+                          retryCount: 0,
+                          batchAck: responsePackCount))
 
         while packetIndex < totalPackets {
             if isCancelled() { throw NinebotError.transport("用户取消了刷机") }
@@ -80,6 +117,7 @@ public final class TftOtaSession {
                 let ack = try readAck(timeout: 15, stage: "TFT Wi-Fi WRITE #\(packetIndex)")
                 if ack.index == 5 && retryCount < 10 {
                     retryCount += 1
+                    totalRetries += 1
                     let acked = ack.payload.count >= 4 ? Int(ack.payload.i32le(at: 0)) : packetIndex
                     let next = (acked < -1 || acked >= totalPackets) ? 0 : acked + 1
                     stage(String(format: "车机请求重传 (%d/10): 回退至第 %d 包 (acked=%d)", retryCount, next, acked))
@@ -97,11 +135,17 @@ public final class TftOtaSession {
             let percent = Swift.min(99, packetIndex * 100 / Swift.max(1, totalPackets))
             if percent != lastPercent || now.timeIntervalSince(lastReport) >= 0.2 || packetIndex == totalPackets {
                 let elapsed = Swift.max(0.1, now.timeIntervalSince(startTime))
-                let sentBytes = Double(packetIndex - startIndex) * Double(TftOtaSession.chunkSize)
+                let deltaBytes = Double(Swift.max(0, packetIndex - startIndex)) * Double(TftOtaSession.chunkSize)
+                let sentBytes = Swift.min(firmware.count, packetIndex * TftOtaSession.chunkSize)
                 progress(Progress(percent: percent,
                                   packetIndex: packetIndex,
                                   totalPackets: totalPackets,
-                                  bytesPerSecond: sentBytes / elapsed))
+                                  bytesPerSecond: deltaBytes / elapsed,
+                                  sentBytes: sentBytes,
+                                  totalBytes: firmware.count,
+                                  elapsedSeconds: elapsed,
+                                  retryCount: totalRetries,
+                                  batchAck: responsePackCount))
                 lastPercent = percent
                 lastReport = now
             }
@@ -126,7 +170,17 @@ public final class TftOtaSession {
                                                  payload: [0]))
         try link.flush()
         Thread.sleep(forTimeInterval: 0.6)
-        progress(Progress(percent: 100, packetIndex: totalPackets, totalPackets: totalPackets, bytesPerSecond: 0))
+        let totalElapsed = Swift.max(0.1, Date().timeIntervalSince(startTime))
+        let avgRate = Double(firmware.count) / totalElapsed
+        progress(Progress(percent: 100,
+                          packetIndex: totalPackets,
+                          totalPackets: totalPackets,
+                          bytesPerSecond: avgRate,
+                          sentBytes: firmware.count,
+                          totalBytes: firmware.count,
+                          elapsedSeconds: totalElapsed,
+                          retryCount: totalRetries,
+                          batchAck: responsePackCount))
         stage("刷机指令已完成！请保持车辆通电等待仪表进度条写完 4 个分区并自动重启（约 30-60 秒）")
         return true
     }

@@ -1,10 +1,10 @@
 # MIOS Flasher · iOS（九号 TFT 2.5.15「米系」仪表固件 / 主题刷写器）
 
-把 Android 版 `miosflasher_v1.6.3.apk`（`com.mios.flasher`，来自 [ninebot-tft-miui-firmware](https://github.com/ampm801031-ux/ninebot-tft-miui-firmware)）**完整逆向后重写为 Swift/SwiftUI 的 iOS 实现**，协议层与 Android 原实现逐字节一致，由 GitHub Actions 云端编译产出**未签名 IPA**。
+## 1.6.5 Build 18 · 全屏主题管理与大主题稳态版
 
-> 只用于自己车辆仪表的固件升级与主题维护。刷机有风险，请确认 TFT 版本为 **2.5.15（0x025F）** 再操作。
->
-> **Git 历史中不包含第三方固件包与主题包**（云端构建时会从上游 v1.6.3 Release 临时下载并打进入 IPA）（`mios-tft.bin`、原厂回滚包、`xiaomi_os.ntm` / `eva_system01.ntm` 等均已移除且不进入 Git 历史），请自行从官方 APK / Release 提取后通过 App 的「导入本地固件 / 本地主题」加载，或自行放入 `App/Resources/` 本地构建。
+基于已实车验证的 iOS 1.6.4 Build 17，同步升级至 [MiOS 1.6.5](https://github.com/ampm801031-ux/ninebot-tft-miui-firmware/releases/tag/v1.6.5) 固件与全套四款内置主题包（均接入独立一级菜单「主题管理」）。完整保留 1.6.4 的 `/data` 只读容量与残留清理、主线程防冻死、UDP 5 次重试及 4s 切槽目录对账兜底。
+
+> **Git 历史中不包含第三方固件包与主题包**（云端构建时会从上游 v1.6.5 Release 临时下载并打进入 IPA）（`mios-tft.bin`、原厂回滚包、`xiaomi_os.ntm` / `eva_system01.ntm` 等均已移除且不进入 Git 历史），请自行从官方 APK / Release 提取后通过 App 的「导入本地固件 / 本地主题」加载，或自行放入 `App/Resources/` 本地构建。
 
 ---
 
@@ -145,7 +145,7 @@ swift test
 2. **读取 Wi-Fi 参数**：点「通过蓝牙读取车机 Wi-Fi 参数」，会拿到车机热点 SSID / 密码 / IP / 端口。
 3. **加入热点**：系统设置 → 无线局域网 → 选择该 SSID（iOS 限制，无法自动加入）→ 回 App 点「测试连通」。
 4. **刷固件**：选包（米系 / 原厂回滚 / 本地导入）→「校验固件包」看分区表 →「开始刷机」。
-5. **管主题**：卡片 ④「刷新目录」→ 上传 `.ntm`（v1.6.3 内置 `xiaomi_os.ntm` 小米澎湃 OS · 光域 / `eva_system01.ntm` / `bmw_id8.ntm` / `ktm_track_big.ntm`）→ 切换 / 删除槽位。
+5. **管主题**：卡片 ④「刷新目录」→ 上传 `.ntm`（v1.6.4 内置 `xiaomi_os.ntm` 小米澎湃 OS · 光域 / `eva_system01.ntm` / `bmw_id8.ntm` / `ktm_track_big.ntm`）→ 切换 / 删除槽位。
 
 ### 未签名 IPA 怎么装
 
@@ -173,9 +173,9 @@ swift test
 
 ---
 
-## 7. 同步上游更新（上游仓库已到 v1.6.3）
+## 7. 同步上游更新（上游仓库已到 v1.6.5）
 
-上游每发一版，按下面四步同步即可，本仓库已按此流程对齐到 **v1.6.3**：
+上游每发一版，按下面四步同步即可，本仓库已按此流程对齐到 **v1.6.5**：
 
 1. **拉新包**：`gh release download <tag> --repo ampm801031-ux/ninebot-tft-miui-firmware`，拿到新 APK 与新资产。
 2. **判协议是否变了**：`jadx -d src --no-res <apk>`，与上一版反编译结果比对
@@ -184,6 +184,33 @@ swift test
    （jadx 偶尔会把某些方法判为"Method not decompiled"，那是反编译失败不是改动，用 `--fallback` 或比对字面量/常量确认。）
 3. **换本地内置资源（可选）**：`unzip -p <apk> assets/xxx > App/Resources/xxx`，并更新 `AppModel.miosAsset` 的 `expectedSize` / `expectedSha256` 与界面版本文案。`App/Resources/*.bin|*.ntm` 已被 `.gitignore` 忽略，只留在本地，不要提交。
 4. **验证 + 云编译**：`swift test`（核心层）→ 推送 → 等 macos-15 Actions → `gh release upload` 更新资产。
+
+### v1.6.5 同步记录（2026-12-23，Build 18）
+
+| 项目 | v1.6.4 | v1.6.5 |
+| --- | --- | --- |
+| `mios-tft.bin` | 4,164,709 B / `b768ebd6…` | **4,165,222 B / `7a0cba32…`** |
+| `xiaomi_os.ntm` | 892,132 B / `dbd98ab1…` | **833,952 B / `73e8eac8…`** |
+| `eva_system01.ntm` | 463,316 B / `9014288d…` | **473,620 B / `e80ea5e6…`** |
+| `bmw_id8.ntm` | 950,664 B / `d0bfc31a…` | **961,528 B / `ba476951…`** |
+| `ktm_track_big.ntm` | 482,000 B / `de5bf4ad…` | **495,280 B / `422d723a…`** |
+| 原厂 2.5.15 回滚包 | 3,995,664 B / `5e1ad2ce…` | 未变 |
+| 协议与功能 | 复用 v1.6.4 `MTH1` / `FS_STAT` / `FS_LIST` 全量协议 | 无新增 opcode；固件新增全屏「主题管理」列表页与独立一级菜单（`NTM_FLAG_SET_CAT4_THEME`）、修复 TCS 切 X1/X2 误显、消除大主题切换主堆竞争（`status=4`）并加速 CRC32 校验；iOS 端完整保留 Build 17 实车修复（`/data` 只读与安全清理、主线程 `@MainActor`、UDP 5 次重试、4s 切槽目录对账兜底） |
+
+### v1.6.4 同步与实车修复记录（2026-12-23，Build 17）
+
+| 项目 | v1.6.3 | v1.6.4 |
+| --- | --- | --- |
+| `mios-tft.bin` | 4,162,727 B / `8aaac709…` | **4,164,709 B / `b768ebd6…`** |
+| `xiaomi_os.ntm` | 886,664 B / `a2c3bc11…` | **892,132 B / `dbd98ab1…`** |
+| `eva_system01.ntm` | 463,316 B / `9014288d…` | 未变 |
+| `bmw_id8.ntm` | 950,664 B / `d0bfc31a…` | 未变 |
+| `ktm_track_big.ntm` | 482,000 B / `de5bf4ad…` | 未变 |
+| 原厂 2.5.15 回滚包 | 3,995,664 B / `5e1ad2ce…` | 未变 |
+| 新增协议与 UI | — | 对齐上游 APK 新增 `MTH_OP_FS_STAT (48)` / `MTH_OP_FS_LIST (49)` 与错误码 `NOSPC (8)` / `NOMEM (9)`；新增「仪表存储 · /data」面板（容量查询、只读目录浏览、带快照核对与二次确认的「清理 MiOS 残留」；刻意不接入任意文件删除 `FS_DELETE (50)` 以防误删原厂文件） |
+| 实车问题修复 | — | 1. **修复读取 Wi-Fi 参数时界面冻死**：补全 `AppModel` 中 5 处 BLE/Wi-Fi `Task` 的 `@MainActor`，移除 `@Published var tftIP` 的嵌套 `didSet` 改为 `.onChange`；<br>2. **修复大主题 UDP 频断与 COMMIT 假报错**：`openThemeChannel` 在 UDP 探测（`attempts=2`）通过后恢复为与 Android 一致的 `attempts=5`（DATA 3.75s / COMMIT 14s）；<br>3. **主题与固件校验体验优化**：上传主题进度条 60 ms 节流（保留全部关键阶段实时提示，固件刷写进度不变）；删除/切换槽位后均复用原连接并后台缓 0.35s 拉目录，切换超时收紧至 4s 且回包丢失时自动核对目录确认（避免卡 14s 假报错）；固件包校验通过新增绿色横幅与对勾反馈、失败新增红色横幅提示；<br>4. **CI 与产物命名优化**：GitHub Actions 使用 `macos-15`（Apple Silicon M1），新增 Codemagic Mac mini M2 构建配置（`codemagic.yaml`）；两套 CI 的 3 种 IPA 变体均自动附带版本号、Build 号、日期、来源构建号（`cm`/`gh`）及 7 位提交哈希，方便区分每次构建 |
+
+> v1.6.4 实车验证通过：蓝牙认证、Wi-Fi 参数读取、1.6.4 固件 OTA 刷写、`/data` 容量查询（12.98 MiB）与目录浏览、950 KB 大主题（BMW iDrive 8）上传激活均已实测通过。
 
 ### v1.6.3 同步记录（2026-12-22）
 

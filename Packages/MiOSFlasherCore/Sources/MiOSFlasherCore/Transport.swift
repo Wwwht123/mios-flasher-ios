@@ -72,10 +72,12 @@ public enum MthStatus: Int {
     case crc = 5
     case badNtm = 6
     case busyOta = 7
+    case nospc = 8
+    case nomem = 9
 
     var isFatal: Bool {
         switch self {
-        case .moving, .full, .badNtm, .busyOta: return true
+        case .moving, .full, .badNtm, .busyOta, .nospc, .nomem: return true
         default: return false
         }
     }
@@ -89,6 +91,8 @@ public enum MthStatus: Int {
         case .crc: return "传输 CRC32 校验失败"
         case .badNtm: return "车机拒绝了该主题包 (NTM1 格式或指令越界校验未通过)"
         case .busyOta: return "车机正在升级固件，暂不可上传主题"
+        case .nospc: return "车机 /data 分区空间不足，请先清理 MiOS 残留或删除旧主题"
+        case .nomem: return "车机内存不足，请重启仪表后重试"
         case .badRequest: return "车机返回请求错误 (status=1)"
         }
     }

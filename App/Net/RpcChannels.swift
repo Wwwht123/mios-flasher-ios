@@ -81,7 +81,7 @@ final class TcpRpcChannel: RpcChannel {
 /// (750 ms, or 2800 ms for Flash operations).
 final class UdpRpcChannel: RpcChannel {
     private let channel: NWChannel
-    private let attempts: Int
+    var attempts: Int
 
     /// Datagrams that did not match the pending request (diagnostics only).
     private(set) var discardedFrames = 0
@@ -128,11 +128,14 @@ final class UdpRpcChannel: RpcChannel {
     }
 
     func exchange(_ packet: [UInt8], timeout: TimeInterval, expectingOp: UInt8, reqId: UInt32) throws -> [UInt8] {
-        let perAttempt = perAttemptTimeout(expectingOp)
+        // Do not retry a cleanup when its acknowledgement is lost.
+        let cleaning = expectingOp == MthClient.Op.fsStat.rawValue && packet.count >= 7 && packet[6] == 1
+        let limit = cleaning ? 1 : attempts
+        let perAttempt = cleaning ? timeout : perAttemptTimeout(expectingOp)
         // 调用方预算至少覆盖一次完整尝试；探测时传入短预算可快速回退 TCP。
         let totalDeadline = Date().addingTimeInterval(max(timeout, perAttempt))
         var lastError: Error = NWChannel.Failure.timeout("UDP 16869")
-        for _ in 0..<attempts {
+        for _ in 0..<limit {
             guard Date() < totalDeadline else { break }
             do {
                 try channel.send(Data(packet))
@@ -151,7 +154,7 @@ final class UdpRpcChannel: RpcChannel {
                 lastError = error
             }
         }
-        throw NinebotError.transport("UDP 16869 未收到匹配应答（\(attempts) 次尝试，已丢弃 \(discardedFrames) 个不匹配包）: \(lastError.localizedDescription)")
+        throw NinebotError.transport("UDP 16869 未收到匹配应答（\(limit) 次尝试，已丢弃 \(discardedFrames) 个不匹配包）: \(lastError.localizedDescription)")
     }
 
     func close() {
