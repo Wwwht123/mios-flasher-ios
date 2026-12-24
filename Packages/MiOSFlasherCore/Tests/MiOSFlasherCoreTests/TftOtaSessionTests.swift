@@ -90,12 +90,16 @@ final class TftOtaSessionTests: XCTestCase {
                                                  versionLabel: "2.5.15")
         let session = TftOtaSession(link: link, firmware: firmware, packageInfo: info)
         var stages = [String]()
-        var lastPercent = -1
-        try session.run(stage: { stages.append($0) }, progress: { lastPercent = $0.percent })
+        var lastProgress: TftOtaSession.Progress?
+        try session.run(stage: { stages.append($0) }, progress: { lastProgress = $0 })
 
         let totalPackets = (firmware.count + 127) / 128
         XCTAssertEqual(link.writePackets, Array(0..<totalPackets))
-        XCTAssertEqual(lastPercent, 100)
+        XCTAssertEqual(lastProgress?.percent, 100)
+        XCTAssertEqual(lastProgress?.sentBytes, firmware.count)
+        XCTAssertEqual(lastProgress?.totalBytes, firmware.count)
+        XCTAssertEqual(lastProgress?.retryCount, 0)
+        XCTAssertEqual(lastProgress?.batchAck, 1)
         XCTAssertTrue(link.resetSeen)
         XCTAssertEqual(link.beginPayload.count, 20)
         XCTAssertEqual(Int(link.beginPayload.i32le(at: 0)), firmware.count)

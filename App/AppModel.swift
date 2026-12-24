@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 import CoreBluetooth
 import Combine
 import MiOSFlasherCore
@@ -81,6 +82,113 @@ struct LocalFile: Identifiable, Equatable {
     var ext: String { url.pathExtension.lowercased() }
 }
 
+/// 刷机实时阶段（用于进度条与步骤灯展示）。
+enum FlashPhase: Int, Equatable {
+    case idle = 0
+    case validating = 1
+    case connecting = 2
+    case transferring = 3
+    case verifying = 4
+    case rebooting = 5
+    case completed = 6
+    case failed = 7
+
+    var shortLabel: String {
+        switch self {
+        case .idle: return "待命"
+        case .validating: return "1/4 校验固件"
+        case .connecting: return "1/4 连接车机"
+        case .transferring: return "2/4 写入固件"
+        case .verifying: return "3/4 校验 MD5/CRC"
+        case .rebooting: return "4/4 重启写分区"
+        case .completed: return "刷写指令完成"
+        case .failed: return "刷写中断/失败"
+        }
+    }
+}
+
+/// 刷机高频遥测快照：独立封装在 FlashLiveState 中，避免刷机期间触发整页 SwiftUI 重绘卡死。
+struct FlashTelemetry: Equatable {
+    var phase: FlashPhase = .idle
+    var fraction: Double = 0
+    var sentBytes: Int = 0
+    var totalBytes: Int = 0
+    var packetIndex: Int = 0
+    var totalPackets: Int = 0
+    var bytesPerSecond: Double = 0
+    var elapsedSeconds: TimeInterval = 0
+    var remainingSeconds: TimeInterval? = nil
+    var retryCount: Int = 0
+    var batchAck: Int = 1
+    var stageText: String = "状态: 待命"
+    var firmwareLabel: String = ""
+    var targetEndpoint: String = ""
+
+    static let idle = FlashTelemetry()
+
+    var hasActivity: Bool {
+        phase != .idle || fraction > 0 || totalBytes > 0
+    }
+}
+
+/// 独立的刷机高频状态对象：仅由 OtaCard 内部的实时监控面板订阅，彻底解除整页重绘阻塞。
+final class FlashLiveState: ObservableObject {
+    @Published var telemetry = FlashTelemetry.idle
+}
+
+/// 独立的主题上传高频状态对象：仅由 ThemeCard 进度条区域订阅，避免 60ms 节流刷新触发整页重绘。
+final class ThemeLiveState: ObservableObject {
+    @Published var progress: Double = 0
+    @Published var stage: String = "主题传输状态: 待命"
+}
+
+/// 延迟连通测试报告（连续多次 TCP 握手 RTT 采样 + 16869 主题端口探测）。
+struct LatencyTestReport: Equatable {
+    let host: String
+    let port: UInt16
+    let localIP: String?
+    let sameSubnet: Bool
+    let attempts: Int
+    let succeeded: Int
+    let rttSamplesMs: [Int]
+    let themePortReachable: Bool
+    let testedAt: Date
+    let errorSummary: String?
+
+    var minMs: Int? { rttSamplesMs.min() }
+    var maxMs: Int? { rttSamplesMs.max() }
+    var avgMs: Int? {
+        guard !rttSamplesMs.isEmpty else { return nil }
+        return rttSamplesMs.reduce(0, +) / rttSamplesMs.count
+    }
+    var isConnected: Bool { succeeded > 0 }
+    var qualityLabel: String {
+        guard let avg = avgMs else { return "不可达" }
+        if avg < 30 { return "极佳" }
+        if avg < 80 { return "良好" }
+        if avg < 180 { return "一般" }
+        return "偏高"
+    }
+}
+
+/// Wi-Fi 通道可视化状态，用于正向绿色反馈、加载指示与顶部状态胶囊。
+enum WifiLinkState: Equatable {
+    case idle
+    case busy(String)
+    case connected(host: String, port: UInt16, localIP: String?, rttMs: Int, detail: String)
+    case failed(String)
+
+    var isConnected: Bool {
+        if case .connected = self { return true }
+        return false
+    }
+
+    var rttMs: Int? {
+        if case .connected(_, _, _, let rtt, _) = self { return rtt }
+        return nil
+    }
+}
+
 final class AppModel: ObservableObject {
     // MARK: BLE
     @Published var devices: [DiscoveredDevice] = []
@@ -102,7 +210,12 @@ final class AppModel: ObservableObject {
     @Published var tftIP = ""
     @Published var tftPort = "16868"
     @Published var wifiStatus = "Wi-Fi 通道状态: 待建立"
+    @Published var wifiState: WifiLinkState = .idle
+    @Published var localWifiIP: String? = nil
+    @Published var latencyReport: LatencyTestReport?
+    @Published var latencyTesting = false
     @Published var wifiBusy = false
+    @Published var wifiJoining = false
 
     // MARK: Firmware
     @Published var firmwareChoice: FirmwareChoice = AppModel.hasBundledMios ? .mios : .custom
@@ -112,6 +225,8 @@ final class AppModel: ObservableObject {
     @Published var flashProgress: Double = 0
     @Published var flashStats = "进度: 0% | 速率: - | 剩余: -"
     @Published var flashing = false
+    /// 刷机高频遥测独立对象（不通过 AppModel 广播，防止整页重绘卡死）。
+    let flashLive = FlashLiveState()
 
     // MARK: Themes
     @Published var storage: MthClient.Storage?
@@ -122,6 +237,7 @@ final class AppModel: ObservableObject {
     @Published var themeStage = "主题传输状态: 待命"
     @Published var themeProgress: Double = 0
     @Published var themeBusy = false
+    let themeLive = ThemeLiveState()
     @Published var importedThemeName: String?
     @Published var importedThemeData: [UInt8]?
 
@@ -138,6 +254,8 @@ final class AppModel: ObservableObject {
     private let session = VehicleSession()
     private let keyStore = PairingKeyStore()
     private var flashToken: CancelToken?
+    private var wifiJoinToken: CancelToken?
+    private var lastAutoProbeTime: TimeInterval = 0
 
     static let miosAsset = FirmwareAsset(resourceName: "mios-tft",
                                          expectedSize: 4_165_222,
@@ -399,6 +517,7 @@ final class AppModel: ObservableObject {
         }
         wifiBusy = true
         wifiStatus = "Wi-Fi 通道状态: 正在读取车机 Wi-Fi 参数..."
+        wifiState = .busy("正在通过蓝牙读取车机 Wi-Fi 参数...")
         Task { @MainActor in
             do {
                 let info = try await session.readTftWifiInfo()
@@ -409,10 +528,13 @@ final class AppModel: ObservableObject {
                     self.storageNote = "连接热点后查询容量，需要仪表固件 1.6.4 或兼容版本"
                 }
                 self.tftPort = String(info.otaPort)
-                self.wifiStatus = "Wi-Fi 通道状态: 参数已读取，点「加入热点」连上车机 Wi-Fi，再点「测试连通」"
+                self.wifiStatus = "Wi-Fi 通道状态: 参数已读取，点「加入热点」连上车机 Wi-Fi，再点「延迟连通测试」"
+                self.wifiState = .idle
                 self.log("[Wi-Fi 信息] SSID: \(info.ssid.isEmpty ? "(空)" : info.ssid) | 密码: \(info.password.isEmpty ? "(空)" : info.password) | IP: \(info.ip) | 端口: \(info.otaPort)")
+                self.refreshLocalWifiStatus(autoProbe: true)
             } catch {
                 self.wifiStatus = "读取车机 Wi-Fi 信息失败: \(error.localizedDescription)"
+                self.wifiState = .failed("读取车机 Wi-Fi 信息失败: \(error.localizedDescription)")
                 self.log("[ERR] \(error.localizedDescription)")
             }
             self.wifiBusy = false
@@ -424,24 +546,88 @@ final class AppModel: ObservableObject {
     func joinHotspot() {
         guard !wifiBusy else { return }
         guard let info = wifiInfo, !info.ssid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            wifiStatus = "Wi-Fi 通道状态: 还没有车机 SSID，请先点「通过蓝牙读取车机 Wi-Fi 参数」"
+            let msg = "还没有车机 SSID，请先点「通过蓝牙读取车机 Wi-Fi 参数」"
+            wifiStatus = "Wi-Fi 通道状态: \(msg)"
+            wifiState = .failed(msg)
             log("[ERR] 未读到车机 SSID，无法加入热点")
             return
         }
         let host = tftIP.trimmingCharacters(in: .whitespaces)
         let port = Int(tftPort.trimmingCharacters(in: .whitespaces)) ?? 16868
+        let token = CancelToken()
+        wifiJoinToken = token
         wifiBusy = true
+        wifiJoining = true
         wifiStatus = "Wi-Fi 通道状态: 正在请求加入车机热点 \(info.ssid) ..."
+        wifiState = .busy("正在请求加入车机热点 \(info.ssid) ...")
         log("[热点] 请求加入 SSID=\(info.ssid)，随后等待 Wi-Fi 关联并实测 \(host):\(port)")
+        var lastProgressLog = ""
         HotspotJoiner.onProgress = { [weak self] msg in
-            self?.log("[热点] \(msg)")
-            self?.wifiStatus = "Wi-Fi 通道状态: \(msg)"
+            guard let self else { return }
+            if msg != lastProgressLog {
+                lastProgressLog = msg
+                self.log("[热点] \(msg)")
+            }
+            self.wifiStatus = "Wi-Fi 通道状态: \(msg)"
+            self.wifiState = .busy(msg)
         }
-        HotspotJoiner.join(ssid: info.ssid, password: info.password, host: host, port: port) { [weak self] outcome in
-            guard let self = self else { return }
+        HotspotJoiner.join(ssid: info.ssid,
+                           password: info.password,
+                           host: host,
+                           port: port,
+                           isCancelled: { token.isCancelled }) { [weak self] outcome in
+            guard let self else { return }
             self.wifiBusy = false
+            self.wifiJoining = false
+            self.wifiJoinToken = nil
+            if let ip = outcome.localIP {
+                self.localWifiIP = ip
+            }
             self.wifiStatus = "Wi-Fi 通道状态: \(outcome.message)"
-            self.log(outcome.joined ? "[热点] \(outcome.message)" : "[WARN] [热点] \(outcome.message)")
+            if outcome.joined {
+                let rtt = outcome.rttMs ?? 0
+                self.wifiState = .connected(host: host,
+                                            port: UInt16(clamping: port),
+                                            localIP: self.localWifiIP,
+                                            rttMs: rtt,
+                                            detail: outcome.message)
+                self.triggerHaptic(.success)
+                self.log("[热点] \(outcome.message)")
+            } else {
+                self.wifiState = .failed(outcome.message)
+                self.log("[WARN] [热点] \(outcome.message)")
+            }
+        }
+    }
+
+    /// 取消正在进行的加入热点等待，防止系统弹窗无回调时界面一直停留在等待态。
+    func cancelJoinHotspot() {
+        wifiJoinToken?.cancel()
+        wifiJoinToken = nil
+        wifiBusy = false
+        wifiJoining = false
+        wifiStatus = "Wi-Fi 通道状态: 已取消加入热点，可直接点「延迟连通测试」核验连接"
+        wifiState = .idle
+        log("[热点] 用户取消了热点等待")
+    }
+
+    /// 刷新本机 Wi-Fi (en0) IP；切回前台时若已连入车机网段，可自动做一次轻量连通核验并给正向反馈。
+    func refreshLocalWifiStatus(autoProbe: Bool = false) {
+        let host = tftIP.trimmingCharacters(in: .whitespaces)
+        DispatchQueue.global(qos: .utility).async {
+            let ip = NetworkInfo.wifiIPv4Address()
+            let sameSubnet = (!host.isEmpty && ip != nil) ? NetworkInfo.sameSubnet(ip!, host) : false
+            DispatchQueue.main.async {
+                self.localWifiIP = ip
+                guard autoProbe, sameSubnet, !self.flashing, !self.latencyTesting, !self.wifiBusy else { return }
+                if !self.wifiState.isConnected {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    guard now - self.lastAutoProbeTime >= 4.0 else { return }
+                    self.lastAutoProbeTime = now
+                    self.log("检测到本机已连入车机网段 (\(ip ?? "-"))，自动执行连通测试...")
+                    self.runLatencyTest(samples: 2)
+                }
+            }
         }
     }
 
@@ -455,33 +641,103 @@ final class AppModel: ObservableObject {
         HotspotJoiner.openWifiSettings()
     }
 
-    func testWifiChannel() {
+    /// 延迟连通测试：连续采样多次 TCP 握手 RTT，并顺带检测 16869 主题通道，给出明确正向反馈。
+    func runLatencyTest(samples: Int = 3) {
         let host = tftIP.trimmingCharacters(in: .whitespaces)
         let port = UInt16(tftPort.trimmingCharacters(in: .whitespaces)) ?? 16868
-        guard !host.isEmpty, !wifiBusy else { return }
-        wifiBusy = true
-        wifiStatus = "Wi-Fi 通道状态: 正在测试 TCP \(host):\(port) ..."
+        guard !host.isEmpty else {
+            let msg = "请先读取车机 Wi-Fi 参数或填写目标 IP"
+            wifiStatus = "Wi-Fi 通道状态: \(msg)"
+            wifiState = .failed(msg)
+            return
+        }
+        guard !latencyTesting, !flashing else { return }
+        latencyTesting = true
+        wifiState = .busy("正在测试 \(host):\(port) 连通性与延迟（共 \(samples) 次）...")
+        wifiStatus = "Wi-Fi 通道状态: 正在测试 TCP \(host):\(port) 延迟..."
+
         DispatchQueue.global(qos: .userInitiated).async {
-            let started = Date()
-            let link = TcpOtaLink(host: host, port: port)
-            do {
-                try link.open(timeout: 4.5)
-                let rtt = Int(Date().timeIntervalSince(started) * 1000)
-                link.close()
-                DispatchQueue.main.async {
-                    self.wifiBusy = false
-                    self.wifiStatus = "Wi-Fi 通道已就绪: \(host):\(port) (延迟 \(rtt) ms) [可直接刷机]"
-                    self.log("TCP \(host):\(port) 已连通，延迟 \(rtt) ms")
+            let localIP = NetworkInfo.wifiIPv4Address()
+            let sameSubnet = localIP.map { NetworkInfo.sameSubnet($0, host) } ?? false
+            var rtts: [Int] = []
+            var lastError: String?
+
+            for idx in 1...samples {
+                let started = Date()
+                let link = TcpOtaLink(host: host, port: port)
+                do {
+                    try link.open(timeout: 3.0)
+                    let rtt = max(1, Int((Date().timeIntervalSince(started) * 1000.0).rounded()))
+                    link.close()
+                    rtts.append(rtt)
+                } catch {
+                    link.close()
+                    lastError = error.localizedDescription
                 }
-            } catch {
-                link.close()
-                DispatchQueue.main.async {
-                    self.wifiBusy = false
-                    self.wifiStatus = "TCP 未连通 (\(error.localizedDescription))"
-                    self.log("[ERR] \(error.localizedDescription)")
+                if idx < samples {
+                    Thread.sleep(forTimeInterval: 0.12)
+                }
+            }
+
+            // 顺带快速探测主题端口 16869（仅在主端口连通时检查，避免额外等待）
+            var themeReachable = false
+            if !rtts.isEmpty {
+                let probe = NWChannel(host: host, port: 16869)
+                do {
+                    try probe.open(timeout: 1.0)
+                    themeReachable = true
+                    probe.close()
+                } catch {
+                    probe.close()
+                    let udp = UdpRpcChannel(host: host, attempts: 1)
+                    if (try? udp.open(timeout: 0.8)) != nil,
+                       (try? MthClient(channel: udp).hello(timeout: 0.5)) != nil {
+                        themeReachable = true
+                    }
+                    udp.close()
+                }
+            }
+
+            let report = LatencyTestReport(
+                host: host,
+                port: port,
+                localIP: localIP,
+                sameSubnet: sameSubnet,
+                attempts: samples,
+                succeeded: rtts.count,
+                rttSamplesMs: rtts,
+                themePortReachable: themeReachable,
+                testedAt: Date(),
+                errorSummary: lastError
+            )
+
+            DispatchQueue.main.async {
+                self.latencyTesting = false
+                self.localWifiIP = localIP
+                self.latencyReport = report
+                if let avg = report.avgMs, let minMs = report.minMs, let maxMs = report.maxMs {
+                    let detail = "已连通 \(host):\(port) · 平均 \(avg) ms (最小 \(minMs) / 最大 \(maxMs) ms · \(report.qualityLabel)) · 成功 \(report.succeeded)/\(report.attempts)"
+                    self.wifiState = .connected(host: host,
+                                                port: port,
+                                                localIP: localIP,
+                                                rttMs: avg,
+                                                detail: detail)
+                    self.wifiStatus = "Wi-Fi 通道已就绪: \(detail)"
+                    self.triggerHaptic(.success)
+                    self.log("[连通测试] \(detail) | 本机IP=\(localIP ?? "-") | 主题16869=\(themeReachable ? "可达" : "未响应")")
+                } else {
+                    let reason = lastError ?? "连接超时"
+                    self.wifiState = .failed("TCP \(host):\(port) 未连通（\(reason)）")
+                    self.wifiStatus = "TCP 未连通 (\(reason))"
+                    self.triggerHaptic(.error)
+                    self.log("[ERR] 延迟连通测试失败: \(reason) (本机IP=\(localIP ?? "无"))")
                 }
             }
         }
+    }
+
+    func testWifiChannel() {
+        runLatencyTest(samples: 3)
     }
 
     // MARK: - Firmware
@@ -589,52 +845,115 @@ final class AppModel: ObservableObject {
         }
         let port = UInt16(tftPort.trimmingCharacters(in: .whitespaces)) ?? 16868
         let choice = firmwareChoice
+        let endpoint = "\(host):\(port)"
         invalidateStorage()
         storageNote = "固件操作结束后请重新查询"
         flashing = true
         flashProgress = 0
         flashStage = "状态: 正在校验固件包..."
+        flashLive.telemetry = FlashTelemetry(
+            phase: .validating,
+            fraction: 0,
+            stageText: "正在校验固件包与分区 MD5...",
+            firmwareLabel: choice.shortTitle,
+            targetEndpoint: endpoint
+        )
+        UIApplication.shared.isIdleTimerDisabled = true
         let token = CancelToken()
         flashToken = token
-        log("开始刷机: \(choice.shortTitle) -> \(host):\(port)")
+        log("开始刷机: \(choice.shortTitle) -> \(endpoint)")
 
         DispatchQueue.global(qos: .userInitiated).async {
             let link = TcpOtaLink(host: host, port: port)
+            var lastUiPush: TimeInterval = 0
             do {
                 let (data, label) = try self.loadFirmware(choice)
                 let info = try FirmwareValidator.validate(data)
+                let totalPackets = (data.count + TftOtaSession.chunkSize - 1) / TftOtaSession.chunkSize
                 self.ui {
                     self.log("固件校验通过: \(label) | \(info.versionLabel) | \(info.totalBytes) B | MD5 \(Hex.encode(Array(info.md5[0..<6])))")
-                    self.flashStage = "状态: 正在连接车机 \(host):\(port) ..."
+                    self.flashLive.telemetry.phase = .connecting
+                    self.flashLive.telemetry.firmwareLabel = label
+                    self.flashLive.telemetry.totalBytes = info.totalBytes
+                    self.flashLive.telemetry.totalPackets = totalPackets
+                    self.flashLive.telemetry.stageText = "正在连接车机 \(endpoint)..."
                 }
                 try link.open(timeout: 4.5)
                 let session = TftOtaSession(link: link, firmware: data, packageInfo: info)
                 try session.run(stage: { message in
+                    let phase: FlashPhase
+                    if message.contains("CRC") && message.contains("等待车机校验") {
+                        phase = .verifying
+                    } else if message.contains("RESET") {
+                        phase = .rebooting
+                    } else if message.contains("刷机指令已完成") {
+                        phase = .completed
+                    } else if message.contains("BEGIN 握手成功") || message.contains("重传") {
+                        phase = .transferring
+                    } else {
+                        phase = .connecting
+                    }
                     self.ui {
-                        self.flashStage = "状态: \(message)"
+                        self.flashLive.telemetry.phase = phase
+                        self.flashLive.telemetry.stageText = message
                         self.log(message)
                     }
                 }, progress: { progress in
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let isEdge = progress.packetIndex == 0 || progress.packetIndex >= progress.totalPackets || progress.percent >= 100
+                    if !isEdge && (now - lastUiPush) < 0.12 { return }
+                    lastUiPush = now
+                    let fraction = progress.totalBytes > 0
+                        ? min(1.0, Double(progress.sentBytes) / Double(progress.totalBytes))
+                        : Double(progress.percent) / 100.0
+                    let remainingBytes = max(0, progress.totalBytes - progress.sentBytes)
+                    let eta: TimeInterval? = progress.bytesPerSecond > 1.0
+                        ? Double(remainingBytes) / progress.bytesPerSecond
+                        : nil
                     self.ui {
-                        self.flashProgress = Double(progress.percent) / 100.0
-                        let speed = Int(progress.bytesPerSecond / 1024.0)
-                        let remaining = progress.totalPackets - progress.packetIndex
-                        let rate = progress.bytesPerSecond > 0 ? Double(remaining) * 128.0 / progress.bytesPerSecond : 0
-                        self.flashStats = "进度: \(progress.percent)% (\(progress.packetIndex)/\(progress.totalPackets)) | 速率: \(speed) KB/s | 剩余: \(String(format: "%.1f", rate)) s"
+                        var t = self.flashLive.telemetry
+                        if t.phase == .connecting || t.phase == .validating {
+                            t.phase = .transferring
+                        }
+                        t.fraction = fraction
+                        t.sentBytes = progress.sentBytes
+                        t.totalBytes = progress.totalBytes
+                        t.packetIndex = progress.packetIndex
+                        t.totalPackets = progress.totalPackets
+                        t.bytesPerSecond = progress.bytesPerSecond
+                        t.elapsedSeconds = progress.elapsedSeconds
+                        t.remainingSeconds = eta
+                        t.retryCount = progress.retryCount
+                        t.batchAck = progress.batchAck
+                        self.flashLive.telemetry = t
                     }
                 }, isCancelled: { token.isCancelled })
                 link.close()
                 self.ui {
+                    UIApplication.shared.isIdleTimerDisabled = false
                     self.flashing = false
                     self.flashProgress = 1
-                    self.flashStage = "状态: 刷机指令完成，等待仪表写入并重启（30-60 秒）"
+                    self.flashStage = "状态: 刷机指令已完成，等待仪表写入并重启（30-60 秒）"
+                    var t = self.flashLive.telemetry
+                    t.phase = .completed
+                    t.fraction = 1.0
+                    t.remainingSeconds = 0
+                    t.stageText = "刷机指令已完成！请保持车辆通电等待仪表写完分区并重启（约 30-60 秒）"
+                    self.flashLive.telemetry = t
+                    self.triggerHaptic(.success)
                     self.log("刷机完成: \(label)")
                 }
             } catch {
                 link.close()
                 self.ui {
+                    UIApplication.shared.isIdleTimerDisabled = false
                     self.flashing = false
                     self.flashStage = "状态: 刷机失败 - \(error.localizedDescription)"
+                    var t = self.flashLive.telemetry
+                    t.phase = .failed
+                    t.stageText = "刷机失败: \(error.localizedDescription)"
+                    self.flashLive.telemetry = t
+                    self.triggerHaptic(.error)
                     self.log("[ERR] 刷机失败: \(error.localizedDescription)")
                 }
             }
@@ -760,6 +1079,8 @@ final class AppModel: ObservableObject {
 
     func handleTftIPChanged() {
         invalidateStorage()
+        wifiState = .idle
+        latencyReport = nil
         storageNote = "连接热点后查询容量，需要仪表固件 1.6.4 或兼容版本"
     }
 
@@ -773,6 +1094,7 @@ final class AppModel: ObservableObject {
         let host = tftIP.trimmingCharacters(in: .whitespaces)
         guard !host.isEmpty, !flashing, !themeBusy else { return }
         themeBusy = true
+        themeLive.progress = 0
         themeStage = "主题传输状态: 正在查询 /data/mios 目录..."
         DispatchQueue.global(qos: .userInitiated).async {
             do {
@@ -838,6 +1160,8 @@ final class AppModel: ObservableObject {
         themeBusy = true
         themeProgress = 0
         themeStage = "正在准备主题包..."
+        themeLive.progress = 0
+        themeLive.stage = "正在准备主题包..."
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let data: [UInt8]
@@ -866,8 +1190,8 @@ final class AppModel: ObservableObject {
                     if isDataTick && (now - lastProgressTick) < 0.06 { return }
                     lastProgressTick = now
                     self.ui {
-                        self.themeProgress = total > 0 ? Double(offset) / Double(total) : 0
-                        self.themeStage = "\(message)"
+                        self.themeLive.progress = total > 0 ? Double(offset) / Double(total) : 0
+                        self.themeLive.stage = "\(message)"
                     }
                 }
                 let catalog = try client.catalog()
@@ -875,18 +1199,26 @@ final class AppModel: ObservableObject {
                 self.ui {
                     self.themeBusy = false
                     self.themeProgress = 1
+                    self.themeLive.progress = 1
+                    let doneText: String
                     if catalog.activeSlot != slot || !matched {
-                        self.themeStage = "上传后目录核验不一致 (激活 #\(catalog.activeSlot), 期望 #\(slot))"
+                        doneText = "上传后目录核验不一致 (激活 #\(catalog.activeSlot), 期望 #\(slot))"
                     } else {
-                        self.themeStage = "主题切换成功: \(label) -> 槽位 #\(slot)"
+                        doneText = "主题切换成功: \(label) -> 槽位 #\(slot)"
                     }
+                    self.themeStage = doneText
+                    self.themeLive.stage = doneText
                     self.catalog = catalog
+                    self.triggerHaptic(.success)
                     self.log("主题上传完成: \(label) -> 槽位 #\(slot)")
                 }
             } catch {
                 self.ui {
                     self.themeBusy = false
-                    self.themeStage = "主题上传失败: \(error.localizedDescription)"
+                    let failText = "主题上传失败: \(error.localizedDescription)"
+                    self.themeStage = failText
+                    self.themeLive.stage = failText
+                    self.triggerHaptic(.error)
                     self.log("[ERR] 主题上传失败: \(error.localizedDescription)")
                 }
             }
@@ -898,6 +1230,7 @@ final class AppModel: ObservableObject {
         guard !host.isEmpty, !flashing, !themeBusy, let catalog = catalog else { return }
         let target = catalog.slots.first { $0.slot == slot }
         themeBusy = true
+        themeLive.progress = 0
         themeStage = "正在切换主题 -> 槽位 #\(slot) ..."
         DispatchQueue.global(qos: .userInitiated).async {
             do {
@@ -955,6 +1288,7 @@ final class AppModel: ObservableObject {
         invalidateStorage()
         storageNote = "主题变动后请重新查询容量"
         themeBusy = true
+        themeLive.progress = 0
         themeStage = "正在删除槽位 #\(slot) ..."
         DispatchQueue.global(qos: .userInitiated).async {
             do {
@@ -1001,6 +1335,12 @@ final class AppModel: ObservableObject {
 
     private func ui(_ work: @escaping () -> Void) {
         DispatchQueue.main.async(execute: work)
+    }
+
+    private func triggerHaptic(_ type: UINotificationFeedbackGenerator.FeedbackType) {
+        let generator = UINotificationFeedbackGenerator()
+        generator.prepare()
+        generator.notificationOccurred(type)
     }
 
     var versionBanner: (text: String, color: Color) {

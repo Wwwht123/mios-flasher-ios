@@ -19,24 +19,57 @@ enum HotspotJoiner {
     struct Outcome {
         let joined: Bool
         let message: String
+        let localIP: String?
+        let rttMs: Int?
+
+        init(joined: Bool, message: String, localIP: String? = nil, rttMs: Int? = nil) {
+            self.joined = joined
+            self.message = message
+            self.localIP = localIP
+            self.rttMs = rttMs
+        }
     }
 
     enum ProbeResult {
-        case reachable
+        case reachable(Int)
         case unreachable(String)
     }
 
     private enum LinkResult {
-        case connected(String)
+        case connected(String, localIP: String, rttMs: Int)
         case noWifi(String)
-        case portUnreachable(String)
+        case portUnreachable(String, localIP: String)
+        case cancelled(String)
 
         var outcome: Outcome {
             switch self {
-            case .connected(let message): return Outcome(joined: true, message: message)
-            case .noWifi(let message), .portUnreachable(let message):
-                return Outcome(joined: false, message: message)
+            case .connected(let message, let localIP, let rttMs):
+                return Outcome(joined: true, message: message, localIP: localIP, rttMs: rttMs)
+            case .portUnreachable(let message, let localIP):
+                return Outcome(joined: false, message: message, localIP: localIP, rttMs: nil)
+            case .noWifi(let message), .cancelled(let message):
+                return Outcome(joined: false, message: message, localIP: nil, rttMs: nil)
             }
+        }
+    }
+
+    /// 保证 completion 只触发一次的线程安全包装，防止并行探测与系统回调重复结算。
+    private final class OnceGate {
+        private let lock = NSLock()
+        private var fired = false
+
+        var isFired: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return fired
+        }
+
+        func tryFire() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if fired { return false }
+            fired = true
+            return true
         }
     }
 
@@ -45,58 +78,124 @@ enum HotspotJoiner {
 
     /// joined == true 表示手机确实在车机热点上（TCP 实测可达）。
     /// 回调保证在主线程。
+    /// 注意：NEHotspotConfigurationManager 底层走系统 XPC，必须在后台队列调用，避免阻塞主线程导致页面滑不动。
     static func join(ssid: String, password: String, host: String, port: Int,
+                     isCancelled: @escaping () -> Bool = { false },
                      completion: @escaping (Outcome) -> Void) {
         let name = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else {
-            completion(Outcome(joined: false, message: "还没有车机 SSID，请先点「通过蓝牙读取车机 Wi-Fi 参数」"))
+            DispatchQueue.main.async {
+                completion(Outcome(joined: false, message: "还没有车机 SSID，请先点「通过蓝牙读取车机 Wi-Fi 参数」"))
+            }
             return
         }
-        onProgress?("已向系统申请加入 \(name)（若弹窗请点「加入」）")
+
+        let gate = OnceGate()
+        let finish: (Outcome) -> Void = { outcome in
+            guard gate.tryFire() else { return }
+            DispatchQueue.main.async { completion(outcome) }
+        }
+
+        DispatchQueue.main.async {
+            onProgress?("已向系统申请加入 \(name)（若弹窗请点「加入」）")
+        }
+
+        // 总超时看门狗（32 秒）：防止某些 iOS 版本下 NEHotspotConfigurationManager 永不回调导致界面一直卡在忙碌态。
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 32) {
+            guard !isCancelled() else { return }
+            let ip = NetworkInfo.wifiIPv4Address()
+            finish(Outcome(
+                joined: false,
+                message: "加入热点响应超时（当前本机 Wi-Fi IP: \(ip ?? "无")）。若状态栏已连上车机 Wi-Fi，请直接点「延迟连通测试」。",
+                localIP: ip
+            ))
+        }
+
+        // 并行快捷探测：iOS 17/18 上用户点「加入」后 Wi-Fi 往往已连上，但系统 apply 回调可能延迟 10-20 秒。
+        // 3 秒后若 en0 已拿到车机同网段 IP 且 TCP 可达，直接宣告连接成功，不再干等系统回调。
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 3.0) {
+            let parallelDeadline = Date().addingTimeInterval(24)
+            while Date() < parallelDeadline && !isCancelled() && !gate.isFired {
+                if let addr = NetworkInfo.wifiIPv4Address(), NetworkInfo.sameSubnet(addr, host) {
+                    let started = Date()
+                    let channel = NWChannel(host: host.trimmingCharacters(in: .whitespaces), port: UInt16(clamping: port))
+                    do {
+                        try channel.open(timeout: 2.5)
+                        let rtt = max(1, Int((Date().timeIntervalSince(started) * 1000.0).rounded()))
+                        channel.close()
+                        finish(Outcome(
+                            joined: true,
+                            message: "已连接车机热点 \(name)（本机 \(addr)），\(host):\(port) 延迟 \(rtt) ms",
+                            localIP: addr,
+                            rttMs: rtt
+                        ))
+                        return
+                    } catch {
+                        channel.close()
+                    }
+                }
+                Thread.sleep(forTimeInterval: 1.0)
+            }
+        }
 
         apply(ssid: name, password: password) { error in
-            DispatchQueue.main.async {
-                guard let error = error else {
+            if isCancelled() {
+                finish(Outcome(joined: false, message: "已取消加入热点"))
+                return
+            }
+            guard let error = error else {
+                DispatchQueue.main.async {
                     onProgress?("系统已接受加入请求，正在等待 Wi-Fi 关联与地址分配...")
-                    // 系统接受了加入请求，但关联 + DHCP 要几秒，先等 Wi-Fi 真正起来。
-                    waitForWifiLink(ssid: name, host: host, port: port, deadline: Date().addingTimeInterval(25)) { result in
-                        completion(result.outcome)
-                    }
-                    return
                 }
+                waitForWifiLink(ssid: name, host: host, port: port, deadline: Date().addingTimeInterval(25), isCancelled: isCancelled) { result in
+                    finish(result.outcome)
+                }
+                return
+            }
 
-                if isAlreadyAssociated(error) {
-                    // 13：可能真连着，也可能只是“记得这个 SSID”。等 Wi-Fi 起来再实测。
+            if isAlreadyAssociated(error) {
+                DispatchQueue.main.async {
                     onProgress?("系统提示已记录该热点，正在确认 Wi-Fi 地址和 OTA 端口...")
-                    waitForWifiLink(ssid: name, host: host, port: port, deadline: Date().addingTimeInterval(6)) { result in
-                        switch result {
-                        case .connected, .portUnreachable:
-                            // 已有关联地址时，端口不通是车机服务问题，不能误删 Wi-Fi 重连。
-                            completion(result.outcome)
-                        case .noWifi:
-                            onProgress?("Wi-Fi 尚无车机网段地址，删除旧记录后重新申请...")
-                            reapply(ssid: name, password: password, host: host, port: port,
-                                    completion: completion)
-                        }
-                    }
-                    return
                 }
+                waitForWifiLink(ssid: name, host: host, port: port, deadline: Date().addingTimeInterval(6), isCancelled: isCancelled) { result in
+                    switch result {
+                    case .connected, .portUnreachable, .cancelled:
+                        finish(result.outcome)
+                    case .noWifi:
+                        DispatchQueue.main.async {
+                            onProgress?("Wi-Fi 尚无车机网段地址，删除旧记录后重新申请...")
+                        }
+                        reapply(ssid: name, password: password, host: host, port: port,
+                                isCancelled: isCancelled, completion: finish)
+                    }
+                }
+                return
+            }
 
-                fallback(ssid: name, password: password, reason: describe(error), completion: completion)
+            DispatchQueue.main.async {
+                fallback(ssid: name, password: password, reason: describe(error), completion: finish)
             }
         }
     }
 
-    /// 删掉系统里记住的旧配置后重新申请，强制 iOS 真正去连接这个热点。
+    /// 删掉系统里记住的旧配置后重新申请，强制 iOS 真正去连接这个热点（后台队列调用避免 XPC 阻塞主线程）。
     private static func reapply(ssid: String, password: String, host: String, port: Int,
+                                isCancelled: @escaping () -> Bool,
                                 completion: @escaping (Outcome) -> Void) {
-        NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
-        apply(ssid: ssid, password: password) { error in
-            DispatchQueue.main.async {
+        DispatchQueue.global(qos: .userInitiated).async {
+            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+            apply(ssid: ssid, password: password) { error in
+                if isCancelled() {
+                    completion(Outcome(joined: false, message: "已取消加入热点"))
+                    return
+                }
                 guard let error = error else {
-                    onProgress?("已重新申请加入，正在等待 Wi-Fi 关联与地址分配...")
+                    DispatchQueue.main.async {
+                        onProgress?("已重新申请加入，正在等待 Wi-Fi 关联与地址分配...")
+                    }
                     waitForWifiLink(ssid: ssid, host: host, port: port,
-                                    deadline: Date().addingTimeInterval(25)) { result in
+                                    deadline: Date().addingTimeInterval(25),
+                                    isCancelled: isCancelled) { result in
                         completion(result.outcome)
                     }
                     return
@@ -106,43 +205,52 @@ enum HotspotJoiner {
                                        message: "系统仍认为已在 \(ssid) 上，但 Wi-Fi 没起来。请到「设置 → 无线局域网」手动连接该 SSID。"))
                     return
                 }
-                fallback(ssid: ssid, password: password, reason: describe(error), completion: completion)
+                DispatchQueue.main.async {
+                    fallback(ssid: ssid, password: password, reason: describe(error), completion: completion)
+                }
             }
         }
     }
 
     /// 轮询：Wi-Fi 接口是否真的拿到地址（关联 + DHCP 完成的标志），再用 BSD Socket 实测 TCP。
     private static func waitForWifiLink(ssid: String, host: String, port: Int, deadline: Date,
+                                        isCancelled: @escaping () -> Bool,
                                         completion: @escaping (LinkResult) -> Void) {
         let waitSeconds = Int(deadline.timeIntervalSinceNow.rounded(.up))
         DispatchQueue.global(qos: .userInitiated).async {
             var attempt = 0
             while Date() < deadline {
+                if isCancelled() {
+                    DispatchQueue.main.async { completion(.cancelled("已取消等待热点连接")) }
+                    return
+                }
                 attempt += 1
                 let wifiAddr = NetworkInfo.wifiIPv4Address()
                 let sameSubnet = wifiAddr.map { NetworkInfo.sameSubnet($0, host) } ?? false
                 if let addr = wifiAddr, sameSubnet {
                     DispatchQueue.main.async {
-                        onProgress?("Wi-Fi 已关联，手机地址 \(addr)，正在用 BSD Socket 实测 \(host):\(port)...")
+                        onProgress?("Wi-Fi 已关联，手机地址 \(addr)，正在实测 \(host):\(port)...")
                     }
                     probe(host: host, port: port, timeout: 4.0) { result in
                         switch result {
-                        case .reachable:
-                            completion(.connected("已加入车机热点 \(ssid)，手机地址 \(addr)，BSD TCP \(host):\(port) 可达"))
+                        case .reachable(let rtt):
+                            completion(.connected("已连接车机热点 \(ssid)（本机 \(addr)），\(host):\(port) 延迟 \(rtt) ms", localIP: addr, rttMs: rtt))
                         case .unreachable(let reason):
                             completion(.portUnreachable(
-                                "Wi-Fi 已连接（\(addr)），但 BSD TCP \(host):\(port) 不可达：\(reason)。无需重新加入热点；若显示端口拒绝，说明车机 OTA 服务未监听，请重新上电仪表。"))
+                                "Wi-Fi 已连接（\(addr)），但 TCP \(host):\(port) 不可达：\(reason)。无需重新加入热点；若显示端口拒绝，说明车机 OTA 服务未监听，请重新上电仪表。",
+                                localIP: addr))
                         }
                     }
                     return
                 }
-                if attempt % 3 == 0 {
-                    let detail = wifiAddr.map { "Wi-Fi 地址 \($0)，与车机 \(host) 不同网段" } ?? "Wi-Fi 还没有地址（未关联或 DHCP 未完成）"
+                if attempt % 4 == 0 {
+                    let elapsedSec = attempt / 2
+                    let detail = wifiAddr.map { "当前 Wi-Fi 地址 \($0)，与车机 \(host) 不同网段" } ?? "Wi-Fi 还没有地址（未关联或 DHCP 未完成）"
                     DispatchQueue.main.async {
-                        onProgress?("等待中（\(attempt) 秒）：\(detail)")
+                        onProgress?("等待中（\(elapsedSec) 秒）：\(detail)")
                     }
                 }
-                Thread.sleep(forTimeInterval: 1.0)
+                Thread.sleep(forTimeInterval: 0.5)
             }
             let wifiAddr = NetworkInfo.wifiIPv4Address()
             let detail = wifiAddr.map { "当前 Wi-Fi 地址是 \($0)，与车机 \(host) 不在同一网段" } ?? "Wi-Fi 始终没有地址"
@@ -154,10 +262,12 @@ enum HotspotJoiner {
     }
 
     private static func apply(ssid: String, password: String, completion: @escaping (Error?) -> Void) {
-        let config = NEHotspotConfiguration(ssid: ssid, passphrase: password, isWEP: false)
-        // joinOnce = false：把热点记进系统已知网络，切到后台也不掉线，刷机期间更稳。
-        config.joinOnce = false
-        NEHotspotConfigurationManager.shared.apply(config, completionHandler: completion)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let config = NEHotspotConfiguration(ssid: ssid, passphrase: password, isWEP: false)
+            // joinOnce = false：把热点记进系统已知网络，切到后台也不掉线，刷机期间更稳。
+            config.joinOnce = false
+            NEHotspotConfigurationManager.shared.apply(config, completionHandler: completion)
+        }
     }
 
     /// 与可用参考 IPA 相同：普通 BSD Socket 建立一次 TCP 连接，不绑定 Wi-Fi 接口。
@@ -177,7 +287,7 @@ enum HotspotJoiner {
                 let rtt = Int(Date().timeIntervalSince(started) * 1000)
                 DispatchQueue.main.async {
                     onProgress?("BSD TCP 连接成功，耗时 \(rtt) ms")
-                    completion(.reachable)
+                    completion(.reachable(rtt))
                 }
             } catch {
                 channel.close()

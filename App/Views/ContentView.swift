@@ -45,7 +45,6 @@ struct KeyValueRow: View {
             Text(value)
                 .font(.system(size: 12, weight: .medium, design: .monospaced))
                 .foregroundColor(valueColor)
-                .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if copyable {
                 Button {
@@ -69,6 +68,7 @@ struct Pill: View {
         Text(text)
             .font(.system(size: 10, weight: .semibold))
             .foregroundColor(color)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(Capsule().fill(color.opacity(0.15)))
@@ -90,7 +90,10 @@ struct ActionButton: View {
                 if let icon = icon {
                     Image(systemName: icon).font(.system(size: 11, weight: .semibold))
                 }
-                Text(title).font(.system(size: 12, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
             .foregroundColor(filled ? Color.black.opacity(0.85) : color)
             .padding(.horizontal, 12)
@@ -179,6 +182,7 @@ struct LocalFileList: View {
 
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showFirmwarePicker = false
     @State private var showThemePicker = false
     @State private var activeModal: ConfirmModalData?
@@ -205,10 +209,28 @@ struct ContentView: View {
             }
 
             ConfirmModalHost(modal: $activeModal)
+                .allowsHitTesting(activeModal != nil)
                 .zIndex(100)
         }
         .preferredColorScheme(.dark)
-        .onAppear { model.refreshLocalFiles() }
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                                    to: nil, from: nil, for: nil)
+                }
+            }
+        }
+        .onAppear {
+            model.refreshLocalFiles()
+            model.refreshLocalWifiStatus(autoProbe: false)
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                model.refreshLocalWifiStatus(autoProbe: true)
+            }
+        }
         .alert("导入结果",
                isPresented: Binding(get: { model.notice != nil },
                                     set: { if !$0 { model.notice = nil } })) {
@@ -247,15 +269,22 @@ struct HeaderCard: View {
                 }
                 Spacer()
             }
-            HStack(spacing: 6) {
-                Pill(text: "v1.6.5 iOS", color: Palette.blue)
-                Pill(text: model.buildLabel, color: Palette.muted)
-                Pill(text: model.bluetoothReady ? "蓝牙已就绪" : "蓝牙未就绪",
-                     color: model.bluetoothReady ? Palette.green : Palette.amber)
-                if model.authenticated {
-                    Pill(text: "已认证", color: Palette.green)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    Pill(text: "v1.6.5 iOS", color: Palette.blue)
+                    Pill(text: model.buildLabel, color: Palette.muted)
+                    Pill(text: model.bluetoothReady ? "蓝牙已就绪" : "蓝牙未就绪",
+                         color: model.bluetoothReady ? Palette.green : Palette.amber)
+                    if model.authenticated {
+                        Pill(text: "已认证", color: Palette.green)
+                    }
+                    if let rtt = model.wifiState.rttMs {
+                        Pill(text: "Wi-Fi 已通 · \(rtt) ms", color: Palette.green)
+                    }
+                    if model.flashing {
+                        Pill(text: "刷机进行中", color: Palette.amber)
+                    }
                 }
-                Spacer()
             }
         }
         .padding(14)
@@ -412,11 +441,16 @@ struct ConnectionCard: View {
 struct WifiCard: View {
     @EnvironmentObject private var model: AppModel
 
+    private var sameSubnetNow: Bool {
+        guard let ip = model.localWifiIP, !model.tftIP.isEmpty else { return false }
+        return NetworkInfo.sameSubnet(ip, model.tftIP.trimmingCharacters(in: .whitespaces))
+    }
+
     var body: some View {
         CardContainer(title: "② 车机 Wi-Fi 通道 (TCP 16868 / 16869)",
-                      subtitle: "点「加入热点」尝试一键连上车机 Wi-Fi；系统不允许时自动复制密码并跳转设置") {
-            ActionButton(title: model.wifiBusy ? "读取中..." : "通过蓝牙读取车机 Wi-Fi 参数",
-                         icon: "wifi", filled: true, disabled: !model.authenticated || model.wifiBusy) {
+                      subtitle: "连上车机热点后会显示绿色就绪横幅，可随时点「延迟连通测试」测 RTT") {
+            ActionButton(title: model.wifiBusy && !model.wifiJoining ? "读取中..." : "通过蓝牙读取车机 Wi-Fi 参数",
+                         icon: "wifi", filled: true, disabled: !model.authenticated || model.wifiBusy || model.flashing) {
                 model.readWifiInfo()
             }
 
@@ -425,11 +459,47 @@ struct WifiCard: View {
                 KeyValueRow(key: "Wi-Fi 密码", value: info.password.isEmpty ? "(空)" : info.password, copyable: true)
                 KeyValueRow(key: "IP / 端口", value: "\(info.ip):\(info.otaPort)", copyable: true)
 
-                ActionButton(title: "加入热点", icon: "wifi.router.fill", color: Palette.green, filled: true,
-                             disabled: model.wifiBusy) {
-                    model.joinHotspot()
+                if model.wifiJoining {
+                    ActionButton(title: "正在加入热点…（点击取消等待）", icon: "xmark.circle.fill",
+                                 color: Palette.amber, filled: true) {
+                        model.cancelJoinHotspot()
+                    }
+                } else {
+                    ActionButton(title: model.wifiState.isConnected ? "已连入热点（重新加入）" : "加入热点",
+                                 icon: "wifi.router.fill", color: Palette.green, filled: true,
+                                 disabled: model.wifiBusy || model.flashing) {
+                        model.joinHotspot()
+                    }
                 }
             }
+
+            // 本机 Wi-Fi IP 实时指示行
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(sameSubnetNow ? Palette.green : (model.localWifiIP != nil ? Palette.amber : Palette.muted))
+                    .frame(width: 7, height: 7)
+                Text("本机 Wi-Fi IP:")
+                    .font(.system(size: 11))
+                    .foregroundColor(Palette.muted)
+                Text(model.localWifiIP ?? "未连接 Wi-Fi")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(sameSubnetNow ? Palette.green : Palette.text)
+                if sameSubnetNow {
+                    Pill(text: "同网段", color: Palette.green)
+                }
+                Spacer()
+                Button {
+                    model.refreshLocalWifiStatus(autoProbe: false)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11))
+                        .foregroundColor(Palette.blue)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.28)))
 
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -460,15 +530,15 @@ struct WifiCard: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                ActionButton(title: "测试连通", icon: "antenna.radiowaves.left.and.right",
-                             disabled: model.wifiBusy) { model.testWifiChannel() }
-                ActionButton(title: "复制 SSID", icon: "doc.on.doc", color: Palette.muted,
-                             disabled: model.wifiInfo == nil) {
-                    if let info = model.wifiInfo { UIPasteboard.general.string = info.ssid }
-                }
-                ActionButton(title: "权限设置", icon: "gearshape", color: Palette.muted,
-                             disabled: false) { model.openAppSettings() }
+            // 突出的延迟连通测试按钮（3次 RTT 采样 + 16869 主题端口检测）
+            ActionButton(
+                title: model.latencyTesting ? "正在测速与连通检测 (3 次采样)..." : "延迟连通测试 (Ping / RTT)",
+                icon: model.latencyTesting ? "hourglass" : "speedometer",
+                color: Palette.blue,
+                filled: true,
+                disabled: model.latencyTesting || model.flashing || model.tftIP.trimmingCharacters(in: .whitespaces).isEmpty
+            ) {
+                model.runLatencyTest(samples: 3)
             }
 
             HStack(spacing: 8) {
@@ -480,23 +550,143 @@ struct WifiCard: View {
                 }
             }
 
-            Text(model.wifiStatus)
-                .font(.system(size: 11))
-                .foregroundColor(Palette.text)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
+                ActionButton(title: "复制 SSID", icon: "doc.on.doc", color: Palette.muted,
+                             disabled: model.wifiInfo == nil) {
+                    if let info = model.wifiInfo { UIPasteboard.general.string = info.ssid }
+                }
+                ActionButton(title: "权限设置", icon: "gearshape", color: Palette.muted,
+                             disabled: false) { model.openAppSettings() }
+            }
+
+            // 正向/加载/失败状态横幅
+            wifiStatusBanner
+
+            // 延迟测试结果详细卡片
+            if let report = model.latencyReport {
+                latencyReportCard(report)
+            }
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("操作步骤").font(.system(size: 11, weight: .semibold)).foregroundColor(Palette.amber)
                 Text("1. 上电仪表，等待热点出现（约 20 秒）")
                 Text("2. 点「通过蓝牙读取车机 Wi-Fi 参数」拿到 SSID / 密码")
-                Text("3. 点「加入热点」，系统弹窗选「加入」；App 会等待 Wi-Fi 关联并实测端口")
-                Text("4. 若一直提示「没有 Wi-Fi 地址」：车机热点可能没在广播，到「设置 → 无线局域网」里看有没有该 SSID，没有就重新上电仪表")
-                Text("5. 若已连接但端口不通：车机可能没开 OTA 服务，或「设置 → 本 App → 本地网络」被关（点「权限设置」检查）")
-                Text("6. 点「测试连通」确认可达，之后即可刷固件或管理主题")
+                Text("3. 点「加入热点」或在系统「无线局域网」手动连接后切回本 App（切回会自动探测连通性）")
+                Text("4. 点「延迟连通测试」确认丢包 0%、绿色已就绪后再开始刷固件或传主题")
             }
             .font(.system(size: 10))
             .foregroundColor(Palette.muted)
         }
+    }
+
+    @ViewBuilder
+    private var wifiStatusBanner: some View {
+        switch model.wifiState {
+        case .connected(let host, let port, let localIP, let rttMs, _):
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundColor(Palette.green)
+                    Text("Wi-Fi 通道已连通，可直接刷机")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(Palette.green)
+                    Spacer()
+                    Pill(text: "\(rttMs) ms", color: Palette.green)
+                }
+                Text("车机 \(host):\(port)" + (localIP.map { " · 本机 \($0)" } ?? ""))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(Palette.text.opacity(0.9))
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Palette.green.opacity(0.14)))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.green.opacity(0.45), lineWidth: 1))
+
+        case .busy(let message):
+            HStack(alignment: .center, spacing: 8) {
+                ProgressView()
+                    .progressViewStyle(CircularProgressViewStyle(tint: Palette.blue))
+                    .scaleEffect(0.85)
+                Text(message)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(Palette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Palette.blue.opacity(0.12)))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.blue.opacity(0.35), lineWidth: 1))
+
+        case .failed(let message):
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 13))
+                    .foregroundColor(Palette.red)
+                    .padding(.top, 1)
+                Text(message)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(Palette.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Palette.red.opacity(0.14)))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.red.opacity(0.4), lineWidth: 1))
+
+        case .idle:
+            Text(model.wifiStatus)
+                .font(.system(size: 11))
+                .foregroundColor(Palette.muted)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func latencyReportCard(_ report: LatencyTestReport) -> some View {
+        let accent: Color = report.isConnected ? Palette.green : Palette.red
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("延迟连通测试结果")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(Palette.text)
+                Spacer()
+                Pill(text: "\(report.succeeded)/\(report.attempts) 成功 · \(report.qualityLabel)", color: accent)
+            }
+            HStack(spacing: 8) {
+                metricCell(label: "平均延迟", value: report.avgMs.map { "\($0) ms" } ?? "超时", color: accent)
+                metricCell(label: "最小 / 最大",
+                           value: (report.minMs != nil && report.maxMs != nil) ? "\(report.minMs!)/\(report.maxMs!) ms" : "-",
+                           color: Palette.text)
+                metricCell(label: "主题 16869",
+                           value: report.themePortReachable ? "可达" : "未响应",
+                           color: report.themePortReachable ? Palette.green : Palette.muted)
+            }
+            if !report.rttSamplesMs.isEmpty {
+                let seq = report.rttSamplesMs.enumerated().map { "#\($0.offset + 1): \($0.element)ms" }.joined(separator: "  ")
+                Text("逐次采样: \(seq)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(Palette.muted)
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.32)))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(accent.opacity(0.35), lineWidth: 1))
+    }
+
+    private func metricCell(label: String, value: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.system(size: 9.5))
+                .foregroundColor(Palette.muted)
+            Text(value)
+                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                .foregroundColor(color)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.04)))
     }
 }
 
@@ -556,7 +746,7 @@ struct OtaCard: View {
             LocalFileList(ext: "bin", asTheme: false)
 
             KeyValueRow(key: "当前包", value: choiceTitle)
-            if model.flashStage.hasPrefix("校验通过") || model.flashStage.contains("刷机指令已完成") {
+            if model.flashStage.hasPrefix("校验通过") || model.flashStage.contains("刷机指令已完成") || model.flashStage.contains("刷机指令完成") {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 12))
@@ -578,20 +768,15 @@ struct OtaCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(8)
                 .background(RoundedRectangle(cornerRadius: 8).fill(Palette.red.opacity(0.14)))
-            } else {
+            } else if !model.flashing {
                 Text(model.flashStage)
                     .font(.system(size: 11))
                     .foregroundColor(Palette.text)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            if model.flashing || model.flashProgress > 0 {
-                ProgressView(value: model.flashProgress)
-                    .progressViewStyle(LinearProgressViewStyle(tint: Palette.green))
-                Text(model.flashStats)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(Palette.muted)
-            }
+            // 独立高频刷写遥测面板：只订阅 model.flashLive，刷机全程不触发页面其他卡片重绘
+            FlashTelemetryPanel(live: model.flashLive, isFlashing: model.flashing)
 
             HStack(spacing: 8) {
                 ActionButton(title: model.flashing ? "刷机中..." : "开始刷机",
@@ -658,6 +843,127 @@ struct OtaCard: View {
                 : "未内置 · 请选择本地原厂回滚包"
         case .custom: return "从「文件」App 选择 mios-tft.bin 类 D2X5 包"
         }
+    }
+}
+
+// MARK: - Isolated live OTA telemetry panel (zero parent-view re-render)
+
+struct FlashTelemetryPanel: View {
+    @ObservedObject var live: FlashLiveState
+    let isFlashing: Bool
+
+    private var t: FlashTelemetry { live.telemetry }
+
+    private var accentColor: Color {
+        switch t.phase {
+        case .failed: return Palette.red
+        case .verifying, .rebooting: return Palette.amber
+        case .completed, .transferring: return Palette.green
+        default: return Palette.blue
+        }
+    }
+
+    var body: some View {
+        if isFlashing || t.hasActivity {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    if isFlashing {
+                        ProgressView()
+                            .progressViewStyle(CircularProgressViewStyle(tint: accentColor))
+                            .scaleEffect(0.8)
+                    } else if t.phase == .completed {
+                        Image(systemName: "checkmark.seal.fill")
+                            .foregroundColor(Palette.green)
+                    } else if t.phase == .failed {
+                        Image(systemName: "xmark.octagon.fill")
+                            .foregroundColor(Palette.red)
+                    }
+                    Pill(text: t.phase.shortLabel, color: accentColor)
+                    Spacer()
+                    Text(String(format: "%.1f%%", min(100.0, max(0.0, t.fraction * 100.0))))
+                        .font(.system(size: 20, weight: .heavy, design: .monospaced))
+                        .foregroundColor(accentColor)
+                }
+
+                ProgressView(value: min(1.0, max(0.0, t.fraction)))
+                    .progressViewStyle(LinearProgressViewStyle(tint: accentColor))
+
+                // 2 x 3 实时数字参数网格
+                VStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        telemetryBox(
+                            title: "已写入 / 总大小",
+                            value: t.totalBytes > 0 ? "\(formatMB(t.sentBytes)) / \(formatMB(t.totalBytes))" : "-",
+                            sub: t.totalBytes > 0 ? "\(t.sentBytes) / \(t.totalBytes) B" : "等待校验"
+                        )
+                        telemetryBox(
+                            title: "数据包 (128 B)",
+                            value: t.totalPackets > 0 ? "\(t.packetIndex) / \(t.totalPackets)" : "-",
+                            sub: "batch=\(t.batchAck) · 重传 \(t.retryCount)"
+                        )
+                    }
+                    HStack(spacing: 6) {
+                        telemetryBox(
+                            title: "实时速率",
+                            value: t.bytesPerSecond > 0 ? String(format: "%.1f KB/s", t.bytesPerSecond / 1024.0) : "-",
+                            sub: t.targetEndpoint.isEmpty ? "TCP OTA" : t.targetEndpoint
+                        )
+                        telemetryBox(
+                            title: "已耗时 / 预计剩余",
+                            value: "\(formatSec(t.elapsedSeconds)) / \(t.remainingSeconds.map(formatSec) ?? "-")",
+                            sub: isFlashing ? "已开启防息屏保护" : "传输结束"
+                        )
+                    }
+                }
+
+                Text(t.stageText)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(Palette.text.opacity(0.9))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(11)
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.36)))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(accentColor.opacity(0.4), lineWidth: 1))
+        }
+    }
+
+    private func telemetryBox(title: String, value: String, sub: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 9.5))
+                .foregroundColor(Palette.muted)
+            Text(value)
+                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                .foregroundColor(Palette.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            Text(sub)
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundColor(Palette.muted)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.04)))
+    }
+
+    private func formatMB(_ bytes: Int) -> String {
+        if bytes < 1_048_576 {
+            return String(format: "%.1f KB", Double(bytes) / 1024.0)
+        }
+        return String(format: "%.2f MB", Double(bytes) / 1_048_576.0)
+    }
+
+    private func formatSec(_ sec: TimeInterval) -> String {
+        let clamped = max(0, sec)
+        if clamped < 60 {
+            return String(format: "%.1fs", clamped)
+        }
+        let m = Int(clamped) / 60
+        let s = Int(clamped) % 60
+        return String(format: "%dm%02ds", m, s)
     }
 }
 
@@ -782,15 +1088,9 @@ struct ThemeCard: View {
                 .foregroundColor(Palette.muted)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            Text(model.themeStage)
-                .font(.system(size: 11))
-                .foregroundColor(Palette.text)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            if model.themeProgress > 0 {
-                ProgressView(value: model.themeProgress)
-                    .progressViewStyle(LinearProgressViewStyle(tint: Palette.amber))
-            }
+            ThemeProgressPanel(live: model.themeLive,
+                               fallbackStage: model.themeStage,
+                               isUploading: model.themeBusy)
         }
         .sheet(isPresented: $showThemePicker) {
             DocumentPicker(
@@ -821,6 +1121,40 @@ struct ThemeCard: View {
     }
 }
 
+// MARK: - Isolated theme upload progress panel
+
+struct ThemeProgressPanel: View {
+    @ObservedObject var live: ThemeLiveState
+    let fallbackStage: String
+    let isUploading: Bool
+
+    var body: some View {
+        let displayStage = (isUploading && live.progress > 0) ? live.stage : fallbackStage
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                if isUploading {
+                    ProgressView()
+                        .progressViewStyle(CircularProgressViewStyle(tint: Palette.amber))
+                        .scaleEffect(0.75)
+                }
+                Text(displayStage)
+                    .font(.system(size: 11))
+                    .foregroundColor(Palette.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if live.progress > 0 {
+                    Text("\(Int((min(1.0, max(0.0, live.progress)) * 100).rounded()))%")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundColor(Palette.amber)
+                }
+            }
+            if live.progress > 0 {
+                ProgressView(value: min(1.0, max(0.0, live.progress)))
+                    .progressViewStyle(LinearProgressViewStyle(tint: Palette.amber))
+            }
+        }
+    }
+}
+
 // MARK: - Card 5: log
 
 struct LogCard: View {
@@ -828,25 +1162,34 @@ struct LogCard: View {
 
     var body: some View {
         CardContainer(title: "⑤ 运行日志", subtitle: "共 \(model.logs.count) 条") {
-            HStack(spacing: 8) {
-                ActionButton(title: "复制全部", icon: "doc.on.doc", color: Palette.muted) {
-                    UIPasteboard.general.string = model.logs.joined(separator: "\n")
+            ScrollViewReader { proxy in
+                HStack(spacing: 8) {
+                    ActionButton(title: "复制全部", icon: "doc.on.doc", color: Palette.muted) {
+                        UIPasteboard.general.string = model.logs.joined(separator: "\n")
+                    }
+                    ActionButton(title: "最新底部", icon: "arrow.down.to.line", color: Palette.blue,
+                                 disabled: model.logs.isEmpty) {
+                        if let last = model.logs.indices.last {
+                            proxy.scrollTo(last, anchor: .bottom)
+                        }
+                    }
+                    ActionButton(title: "清空", icon: "trash", color: Palette.muted) { model.clearLog() }
                 }
-                ActionButton(title: "清空", icon: "trash", color: Palette.muted) { model.clearLog() }
-            }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(model.logs.enumerated()), id: \.offset) { item in
-                        Text(item.element)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundColor(item.element.contains("[ERR]") ? Palette.red : Palette.muted)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(model.logs.enumerated()), id: \.offset) { item in
+                            Text(item.element)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(item.element.contains("[ERR]") ? Palette.red : Palette.muted)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .id(item.offset)
+                        }
                     }
                 }
+                .frame(height: 180)
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.35)))
             }
-            .frame(height: 180)
-            .padding(8)
-            .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.35)))
         }
     }
 }
